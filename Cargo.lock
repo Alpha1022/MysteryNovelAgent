@@ -2589,7 +2589,7 @@ dependencies = [
 
 [[package]]
 name = "mystery-gui"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "dunce",
  "mystery-novel-agent",
@@ -2608,7 +2608,7 @@ dependencies = [
 
 [[package]]
 name = "mystery-novel-agent"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "character_converter",
@@ -2620,6 +2620,7 @@ dependencies = [
  "flate2",
  "percent-encoding",
  "pinyin",
+ "quick-xml",
  "rbook",
  "regex",
  "reqwest 0.12.28",
@@ -2627,7 +2628,9 @@ dependencies = [
  "scraper",
  "serde",
  "serde_json",
+ "sha2",
  "sysinfo",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "toml 0.8.2",

@@ -1,6 +1,6 @@
 [package]
 name = "mystery-novel-agent"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 
 [lib]
@@ -25,6 +25,9 @@ dialoguer = "0.11"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 percent-encoding = "2"
+quick-xml = "0.41"
+sha2 = "0.10"
+tempfile = "3"
 regex = "1"
 clap = { version = "4", features = ["derive"] }
 comfy-table = "7"
