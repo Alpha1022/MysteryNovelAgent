@@ -87,6 +87,15 @@ pub fn init_tables(conn: &Connection) -> SqlResult<()> {
   Ok(())
 }
 
+/// 旧版快照没有书架顺序列。只读取其结构，绝不在云端快照上执行迁移。
+fn has_shelf_order(conn: &Connection) -> SqlResult<bool> {
+  conn.query_row(
+    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('books') WHERE name = 'shelf_order')",
+    [],
+    |row| row.get(0),
+  )
+}
+
 /// 迁移：为旧表补充新增字段（ALTER TABLE 幂等，列已存在时静默忽略）
 fn migrate(conn: &Connection) -> SqlResult<()> {
   let _ = conn.execute("ALTER TABLE books ADD COLUMN status TEXT DEFAULT '想读'", []);
@@ -108,6 +117,10 @@ fn migrate(conn: &Connection) -> SqlResult<()> {
   let _ = conn.execute("ALTER TABLE comments ADD COLUMN source_ref TEXT", []);
   // 多书库：书籍归属的书库 ID（旧数据 NULL，由启动迁移归入默认书库）
   let _ = conn.execute("ALTER TABLE books ADD COLUMN library_id TEXT", []);
+  // 仅同步后顺序与本机 ID 不同的书需要显式位置，新导入的书仍按递增 ID 追加。
+  if !has_shelf_order(conn)? {
+    conn.execute("ALTER TABLE books ADD COLUMN shelf_order INTEGER", [])?;
+  }
   // 来源项目的标签（JSON 数组；仅 claspclub 来源有）
   let _ = conn.execute("ALTER TABLE sources ADD COLUMN tags TEXT", []);
   // 来源项目的系列信息（仅 claspclub 来源有）
@@ -576,7 +589,7 @@ pub fn get_shelf_books(conn: &Connection) -> SqlResult<Vec<ShelfRow>> {
   let mut stmt = conn.prepare(
     "SELECT title, COALESCE(author,''), COALESCE(status,'想读'), COALESCE(my_review,''),
             cover_path, COALESCE(clasp_ids,''), COALESCE(series_name,''), series_order
-     FROM books ORDER BY id",
+     FROM books ORDER BY COALESCE(shelf_order, id), id",
   )?;
   let rows = stmt.query_map([], |row| {
     Ok(ShelfRow {
@@ -628,7 +641,7 @@ pub fn get_book_cards(
             OR LOWER(title) LIKE '%' || ?2 || '%'
             OR LOWER(COALESCE(author,'')) LIKE '%' || ?2 || '%')
        AND (?3 IS NULL OR library_id = ?3)
-     ORDER BY id",
+     ORDER BY COALESCE(shelf_order, id), id",
   )?;
   let rows = stmt.query_map(rusqlite::params![status, search, library_id], |row| {
     Ok(BookCardRow {
@@ -1100,7 +1113,8 @@ pub fn replace_library_from_remote(
       COALESCE(library_file,''), COALESCE(clasp_ids,'[]'), COALESCE(merged_from,''),
       COALESCE(douban_urls,'[]')
     FROM books";
-  let mut stmt = remote.prepare(sql)?;
+  let order = if has_shelf_order(remote)? { "COALESCE(shelf_order, id), id" } else { "id" };
+  let mut stmt = remote.prepare(&format!("{sql} ORDER BY {order}"))?;
   let rows = stmt.query_map([], |r| {
     Ok(RemoteBookRow {
       remote_id: r.get(0)?,
@@ -1149,6 +1163,7 @@ pub fn replace_library_from_remote(
     .map(|(id, lf)| (lf.clone(), *id))
     .collect();
 
+  let mut ordered_ids = Vec::new();
   for b in &remote_books {
     // 只覆盖远端目录中真实存在的书
     if b.library_file.is_empty() || !remote_files.contains(&b.library_file) {
@@ -1183,6 +1198,7 @@ pub fn replace_library_from_remote(
       )?;
       copy_remote_comments(&tx, remote, b.remote_id, local_id)?;
       copy_remote_sources(&tx, remote, b.remote_id, local_id, covers_dir)?;
+      ordered_ids.push(local_id);
       stats.updated += 1;
     } else {
       tx.execute(
@@ -1199,9 +1215,22 @@ pub fn replace_library_from_remote(
       let new_id = tx.last_insert_rowid();
       copy_remote_comments(&tx, remote, b.remote_id, new_id)?;
       copy_remote_sources(&tx, remote, b.remote_id, new_id, covers_dir)?;
+      ordered_ids.push(new_id);
       stats.inserted += 1;
     }
   }
+
+  // 复用这些书在本机占用的位置，以来源书序重新分配。保留本地主键、历史书籍
+  // 和其他书库的位置，避免远端的大 ID 让下一本本地新书插到书架中间。
+  let mut positions = ordered_ids.clone();
+  positions.sort_unstable();
+  let mut set_order = tx.prepare(
+    "UPDATE books SET shelf_order = ?1 WHERE id = ?2 AND shelf_order IS NOT ?1",
+  )?;
+  for (id, pos) in ordered_ids.into_iter().zip(positions) {
+    set_order.execute(rusqlite::params![(id != pos).then_some(pos), id])?;
+  }
+  drop(set_order);
 
   // 本地该书库中远端已不存在的书 → 整行删除（仅限登记过 library_file 的；
   // 无 library_file 的历史数据不属于文件同步域，保持不动）
@@ -1847,6 +1876,45 @@ mod tests {
     assert_eq!(rebase_cover_path("", &dir), None);
 
     let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn synced_shelf_preserves_source_order_and_local_ids_across_devices() {
+    fn add(conn: &Connection, file: &str) -> i64 {
+      conn.execute(
+        "INSERT INTO books (title, library_file, library_id) VALUES (?1, ?1, 'L')",
+        [file],
+      ).unwrap();
+      conn.last_insert_rowid()
+    }
+    fn titles(conn: &Connection) -> Vec<String> {
+      get_book_cards(conn, None, None, Some("L")).unwrap().into_iter().map(|b| b.title).collect()
+    }
+    let remote = test_conn();
+    // 旧版快照：ID 有空洞，顺序既不同于文件名，也不同于接收端已有书籍的 ID。
+    remote.execute("ALTER TABLE books DROP COLUMN shelf_order", []).unwrap();
+    add(&remote, "z.epub");
+    remote.execute("UPDATE books SET id = 900 WHERE title = 'z.epub'", []).unwrap();
+    add(&remote, "a.epub");
+    add(&remote, "b.epub");
+    let local = test_conn();
+    let b = add(&local, "b.epub");
+    let z = add(&local, "z.epub");
+    let files = ["z.epub".to_owned(), "a.epub".to_owned(), "b.epub".to_owned()].into();
+    let covers = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+      replace_library_from_remote(&local, &remote, "L", covers.path(), &files).unwrap();
+      assert_eq!(titles(&local), ["z.epub", "a.epub", "b.epub"]);
+      assert_eq!(get_book_detail(&local, z).unwrap().unwrap().title, "z.epub");
+      assert_eq!(get_book_detail(&local, b).unwrap().unwrap().title, "b.epub");
+    }
+    let third = test_conn();
+    replace_library_from_remote(&third, &local, "L", covers.path(), &files).unwrap();
+    assert_eq!(titles(&third), titles(&local));
+    add(&local, "next.epub");
+    assert_eq!(titles(&local), ["z.epub", "a.epub", "b.epub", "next.epub"]);
+    migrate(&remote).unwrap();
+    assert_eq!(titles(&remote), titles(&third));
   }
 
   /// 从云端覆盖同步：整行覆盖 / 并入 / 移除，其他书库与无 library_file 书籍不受影响

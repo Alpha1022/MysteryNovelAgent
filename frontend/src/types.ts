@@ -120,6 +120,8 @@ export interface WebDavReport {
   /** 完整覆盖语义：本次删除的云端/本地多余文件数 */
   deleted: number;
   skipped: number;
+  /** 本地内容与已验证的远端缓存一致的文件数，含封面 */
+  cache_hits: number;
   failed: number;
   /** 数据库覆盖：云端有而本地无 → 并入 */
   books_imported: number;

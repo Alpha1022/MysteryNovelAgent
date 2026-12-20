@@ -347,7 +347,7 @@ export default function LibraryPage() {
     const arr = [...filteredBooks];
     switch (sortKey) {
       case "recent":
-        return arr.sort((a, b) => b.id - a.id);
+        return arr.reverse(); // 后端已按来源书架的添加顺序返回
       case "title":
         return arr.sort((a, b) => zhCollator.compare(a.title, b.title));
       case "author":
@@ -356,11 +356,10 @@ export default function LibraryPage() {
         return arr.sort(
           (a, b) =>
             zhCollator.compare(a.series_name, b.series_name) ||
-            (a.series_order ?? 0) - (b.series_order ?? 0) ||
-            a.id - b.id,
+            (a.series_order ?? 0) - (b.series_order ?? 0),
         );
       default:
-        return arr; // 数据库 id 顺序（添加顺序）
+        return arr; // 书架添加顺序，同步后沿用来源书库的顺序
     }
   }, [filteredBooks, sortKey]);
 
@@ -608,7 +607,8 @@ export default function LibraryPage() {
         r.errors.length > 0
           ? `；${r.errors[0]}${r.errors.length > 1 ? `（等 ${r.errors.length} 条错误，详见日志）` : ""}`
           : "";
-      setNotice(base + dbPart + failPart + errPart);
+      const cachePart = "，缓存命中 " + r.cache_hits + " 个文件（含封面）";
+      setNotice(base + cachePart + dbPart + failPart + errPart);
       // 数据/文件有变动时刷新书架
       if (r.books_imported + r.books_deleted > 0 || dir === "pull") setRefresh((k) => k + 1);
     } catch (e) {

@@ -13,6 +13,8 @@ struct MockDav {
   files: HashMap<String, Vec<u8>>,
   version: usize,
   fail_get: bool,
+  mkcols: Vec<String>,
+  missing_dirs: bool,
   gets: Vec<String>,
   puts: Vec<String>,
 }
@@ -25,8 +27,14 @@ impl MockDav {
 
   fn respond(&mut self, method: &str, path: &str, bytes: Vec<u8>) -> (u16, Vec<u8>) {
     match method {
-      "MKCOL" => (201, vec![]),
+      "MKCOL" => {
+        self.mkcols.push(path.into());
+        (201, vec![])
+      }
       "PROPFIND" => {
+        if self.missing_dirs && !self.mkcols.iter().any(|p| p == path) {
+          return (404, vec![]);
+        }
         let mut xml = String::from(r#"<D:multistatus xmlns:D="DAV:">"#);
         for (file, data) in &self.files {
           if file.rsplit_once('/').unwrap().0 != path {
@@ -166,7 +174,8 @@ async fn same_length_changes_sync_both_ways_and_verified_matches_are_skipped() {
     dav.puts.clear();
   }
   let report = push_library(&cfg, &ctx, &cancel, |_| {}).await.unwrap();
-  assert_eq!((report.uploaded, report.skipped), (1, 1));
+  assert_eq!((report.uploaded, report.skipped, report.cache_hits), (1, 1, 1));
+  assert!(server.lock().unwrap().mkcols.is_empty(), "已有目录不重复 MKCOL");
   {
     let dav = server.lock().unwrap();
     assert_eq!(dav.gets, [jpg]); // 强 ETag 命中时无需再读 EPUB
@@ -195,9 +204,16 @@ async fn same_length_changes_sync_both_ways_and_verified_matches_are_skipped() {
   );
   assert_eq!(std::fs::read(&book).unwrap(), b"book3");
   assert_eq!(std::fs::read(&cover).unwrap(), b"cover3");
-  assert_eq!(server.lock().unwrap().gets, [jpg, epub, snapshot]); // 校验后不重复 GET
+  {
+    let mut dav = server.lock().unwrap();
+    assert_eq!(dav.gets.pop().as_deref(), Some(snapshot));
+    dav.gets.sort();
+    assert_eq!(dav.gets, [jpg, epub]); // 文件并行传输，校验后不重复 GET
+    dav.gets.clear();
+  }
   let report = pull_library(&cfg, &ctx, &cancel, |_| {}).await.unwrap();
-  assert_eq!((report.downloaded, report.skipped), (1, 1));
+  assert_eq!((report.downloaded, report.skipped, report.cache_hits), (1, 1, 1));
+  assert_eq!(server.lock().unwrap().gets, [jpg, snapshot]);
 
   std::fs::write(&book, b"book4").unwrap();
   let report = pull_library(&cfg, &ctx, &cancel, |_| {}).await.unwrap();
@@ -220,5 +236,31 @@ async fn same_length_changes_sync_both_ways_and_verified_matches_are_skipped() {
   let report = push_library(&cfg, &ctx, &cancel, |_| {}).await.unwrap();
   assert_eq!((report.failed, report.skipped, report.uploaded), (2, 0, 0));
   assert!(server.lock().unwrap().puts.is_empty());
+  // 只有缺失目录才建目录。云端无快照时，文件名排序决定新增记录的顺序。
+  {
+    let mut dav = server.lock().unwrap();
+    dav.missing_dirs = true;
+    dav.fail_get = false;
+    dav.files.clear();
+  }
+  mystery_novel_agent::webdav::test_connection(&cfg, ctx.name).await.unwrap();
+  {
+    let mut dav = server.lock().unwrap();
+    assert_eq!(dav.mkcols, ["/books", "/books/covers"]);
+    for name in ["z.epub", "b.epub", "a.epub"] {
+      dav.files.insert(format!("/books/{name}"), vec![0]);
+    }
+  }
+  for _ in 0..2 {
+    let report = pull_library(&cfg, &ctx, &cancel, |_| {}).await.unwrap();
+    assert_eq!(report.failed, 0);
+    let conn = db::open_db(&AppConfig::load().database_file().to_string_lossy()).unwrap();
+    let titles: Vec<_> = db::get_book_cards(&conn, None, None, Some(ctx.library_id))
+      .unwrap().into_iter().map(|book| book.title).collect();
+    assert_eq!(titles, ["测试", "a", "b", "z"]);
+  }
+  let cancelled = SyncCancel::new();
+  cancelled.cancel();
+  assert!(push_library(&cfg, &ctx, &cancelled, |_| {}).await.is_err());
   task.abort();
 }

@@ -1114,6 +1114,7 @@ function WebDavPanel({
               {lastDir === "push"
                 ? `推送完成：本地 ${report.total} 本，上传 ${report.uploaded}，删除云端多余 ${report.deleted}，跳过 ${report.skipped}`
                 : `拉取完成：云端 ${report.total} 本，下载 ${report.downloaded}，删除本地多余 ${report.deleted}，跳过 ${report.skipped}`}
+              ，缓存命中 {report.cache_hits} 个文件（含封面）
               {(report.books_imported > 0 ||
                 report.books_updated > 0 ||
                 report.books_deleted > 0) &&
