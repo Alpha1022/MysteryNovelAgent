@@ -316,11 +316,12 @@ jobs:
           mkdir -p "$out" dist
           lipo -create binaries/mac-bin-{aarch64,x86_64}-apple-darwin/mystery-gui -output "$out/mystery-gui"
           chmod +x "$out/mystery-gui"
-          lipo -verify_arch arm64 x86_64 "$out/mystery-gui"
+          # Xcode 的 -verify_arch 会将后面所有参数当作架构名，输入文件必须在它前面。
+          lipo "$out/mystery-gui" -verify_arch arm64 x86_64
           cargo tauri bundle --target universal-apple-darwin --bundles app,dmg --ci
           apps=("$out"/bundle/macos/*.app)
           binary=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${apps[0]}/Contents/Info.plist")
-          lipo -verify_arch arm64 x86_64 "${apps[0]}/Contents/MacOS/$binary"
+          lipo "${apps[0]}/Contents/MacOS/$binary" -verify_arch arm64 x86_64
           cp "$out"/bundle/dmg/*.dmg dist/mystery-shelf-macos-universal.dmg
       - uses: actions/upload-artifact@v6
         with:
