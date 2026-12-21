@@ -288,9 +288,13 @@ commit_import（应用编辑 → finalize_import 落盘 → persist_import 入�
 
 **语义**：推送 = 本地完整覆盖云端；拉取 = 云端完整覆盖本地。**仅手动触发**、仅当前书库（后端校验 `current_library`）。远端布局 `{remote_dir}/{书库名}/`（同名书库跨设备自动对齐）。
 
-**内容校验**　同名 EPUB 和封面只有在 SHA-256 一致时才跳过。长度不同可直接判为变更。客户端按服务器、账号、远端书库及相对路径缓存 GET/PUT 响应的版本标识和对应内容摘要。标准强 ETag 可用，坚果云官方 HTTPS 端点另兼容 22 位无引号版本标识，弱 ETag 不参与缓存。每次重新计算本地摘要，只有 PROPFIND 返回相同的有效标识才复用远端摘要。缓存缺失、版本变化或验证器不可用时，推送会流式读取远端计算摘要，拉取复用同一次 GET 的内容并在写完临时文件后替换目标。
+**内容校验**　同名 EPUB 和封面按 SHA-256 比较。长度不同直接判为变更。本机按服务器、账号、远端书库和相对路径缓存响应 ETag 与内容摘要。仅标准强 ETag 和坚果云官方 HTTPS 端点的 22 位无引号标识可复用。上传新文件后若 PUT 缺少 ETag，会回读验证后再绑定标识，避免把其他写入者的版本关联到本地摘要。
 
-**并发与缓存**　同时列取书库与封面目录，推送仅在目录缺失时执行 MKCOL。每次最多并行处理 4 个文件，由调度端统一记录结果。同步报告的 cache_hits 统计本地内容与已验证远端摘要一致的 EPUB 和封面，skipped 只计 EPUB。
+**云端清单**　`webdav/manifest.rs` 将已验证的文件按路径排序，记录大小、ETag 与 SHA-256。推送成功后按需更新 `mystery_novel.hashes.v1.json`，拉取只读。只对本次 PROPFIND 实际列出的文件做查询，路径、长度、标识都匹配且本地摘要相同时才跳过传输。清单限制为 8 MiB，校验版本和文件表摘要。清单或本机缓存不可用时按需 GET 远端，拉取复用同一响应写文件。清单无需包含数据库和自身。
+
+**并发与缓存**　书库与封面目录并行列出，推送仅在目录缺失时执行 MKCOL。文件并发上限为 4。新增首条缓存立即保存，之后每 16 处变更或满 2 秒后有变更时写入，退出传输循环前保存余下结果。`cache_hits` 含 EPUB 和封面，`manifest_hits` 是其中来自云端清单的部分，`skipped` 只计 EPUB。
+
+**暂停与续传**　`webdav/retry.rs` 对同一轮同步共享退避状态。遇到 429 或 503 后改为串行，每个请求最多重试两次，尊重 Retry-After。持续受限时停止发新请求。文件阶段失败则跳过删除和快照覆盖。下载快照失败或损坏时不删除本地多余文件。已启用 WebDAV 的书库在完整拉取后清扫无主封面，避免启动和退出时丢失未登记的进度。
 
 **推送**：变更的 EPUB 与封面逐个 PUT；云端多余文件 DELETE；数据库以 **`VACUUM INTO` 一致性快照**整份上传（保证库文件在写入中途不损坏；快照失败回退直读文件上传）。
 
@@ -339,6 +343,8 @@ commit_import（应用编辑 → finalize_import 落盘 → persist_import 入�
 | `save_book_review` | 保存到 `books.my_review`。详情页仅更新正文，书虫传 `markRead` 时一并标记已读 | 拒绝空书评，目标已删除时返回错误 |
 | `get_reader_content` | 内置阅读器：按 spine 提取章节正文（脚本/事件属性剥离 + 图片 data URI 内联，单图 10MB/全书 64MB 预算上限） | 大书解析走 spawn_blocking；无章节时报错 |
 | `reset_book_series` | 按各 clasp 来源系列信息重设书籍系列（inherit_series 规则；旧数据缺系列自动回拉详情回填来源行）并同步 EPUB 副本 | 来源系列不一致时报错拒绝 |
+| `get_word_counts` | 按当前书库本地 ID 分批统计 EPUB 字数。以 SHA-256 为键写入本机 `word-counts-v1.db` | 每批最多 32 本，文件读取和解析在 `spawn_blocking` 中执行，无法统计时返回空值 |
+| `get_webdav_log` | 读取本机 `app.log` 末尾 512 KiB 中最近 300 条同步记录 | 按最新优先返回，隐藏请求地址 |
 | `webdav_test` / `webdav_push` / `webdav_pull` | WebDav 连接测试（按书库名建远程子目录 + PROPFIND）/ **同步到云端**：本地完整覆盖云端 / **从云端同步**：云端完整覆盖本地（详见 §12） | 仅手动触发、**仅当前书库**可同步（后端校验 current_library）；进度经 task-progress 实时推送（phase 前缀 `webdav-`），task_id 注册 SyncTaskRegistry 供「打断」；凭据存 config.toml |
 | `is_mobile` / `fs_roots` / `list_fs_dir` / `create_fs_dir` | 内置文件浏览器支撑（移动端选书/选目录/新建文件夹；桌面走系统原生对话框） | 列目录失败时 UI 提示授予"所有文件访问" |
 | `write_text_file` / `read_text_file` | 会话导出/导入 JSON（路径经系统保存/打开对话框取得） | 本地文件 IO |
@@ -348,7 +354,7 @@ commit_import（应用编辑 → finalize_import 落盘 → persist_import 入�
 ### 14.2 前端结构（frontend/src/）
 
 - 页面：`LibraryPage`（书架 + 全部导入入口）、`BookDetailPage`（详情/短评/来源管理/阅读器）；
-- 组件：`AddBookModal`（搜索→豆瓣→确认三步弹窗）、`ReviewModal`（已读 AI 书评会话）、`ReaderModal`、`SettingsModal`（书库/LLM/WebDav 三页签）、`Chatbot`（书虫，多会话 localStorage）、`FilterSidebar`/`SearchBar`/`BookCard`/`SourcesModal`/`EditMetaModal`/`PathPickerHost`（移动端文件浏览器）等；
+- 组件：`AddBookModal`（搜索→豆瓣→确认三步弹窗）、`ReviewModal`（已读 AI 书评会话）、`ReaderModal`、`SettingsModal`（书库/LLM/WebDAV/网络四个标签，窄屏顶部导航）、`WordSummary`（当前书目字数统计）、`Chatbot`（书虫，多会话 localStorage）、`FilterSidebar`/`SearchBar`/`BookCard`/`SourcesModal`/`EditMetaModal`/`PathPickerHost`（移动端文件浏览器）等；
 - 图片一律经命令通道取字节（`read_cover_file`/`fetch_cover_image`）→ blob URL + 会话级 Map 缓存 —— 不用 convertFileSrc/asset 协议（Android WebView 下对绝对路径不可靠）；
 - 长任务进度统一监听 `task-progress` 事件；批量条可打断（停止剩余 + `cancel_task` 中断当前）。
 
@@ -417,7 +423,7 @@ CLI 是单任务顺序流程；GUI 把 DB 调用放进 `#[tauri::command] async 
 数据质量优于数量（AGENTS.md 原则 4）：太短的评论（"好看""一般"）对知识库没有价值；有用数是豆瓣社区的质量信号。不足 5 条时放宽取最长 5 条 —— 保证冷门书也有内容。
 
 **Q：为什么自己手写 WebDav 而不用库？**
-需求只有四个动词（MKCOL/PROPFIND/PUT/DELETE）+ 特殊的"整库覆盖"语义；reqwest 手发 XML 即可，避免引入带额外运行时/依赖树的 WebDAV 客户端（AGENTS.md：不随意引入新依赖）。
+需求只有五个动词（MKCOL/PROPFIND/GET/PUT/DELETE）+ 特殊的"整库覆盖"语义；reqwest 手发 XML 即可，避免引入带额外运行时/依赖树的 WebDAV 客户端（AGENTS.md：不随意引入新依赖）。
 
 **Q：为什么用 Tauri 而不是 Electron？**
 Rust 核心库直接被复用（同一 crate 作为 path 依赖）；体积与内存远小于 Electron；还免费得到 Android 目标。代价是 WebView2 的一些平台怪癖（如上述拖拽），都有解法。

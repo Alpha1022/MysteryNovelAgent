@@ -1,5 +1,6 @@
 import { useNavigate } from "react-router-dom";
 import type { BookCard } from "../types";
+import { exactWords, shortWords } from "../utils/wordCounts";
 import CoverImage from "./CoverImage";
 import StatusBadge from "./StatusBadge";
 
@@ -11,6 +12,7 @@ const badgeClass: Record<string, string> = {
 
 export default function BookCardItem({
   book,
+  words,
   index,
   onStatusChange,
   selectMode,
@@ -19,6 +21,7 @@ export default function BookCardItem({
   onToggle,
 }: {
   book: BookCard;
+  words?: number | null;
   index: number;
   onStatusChange?: (id: number, status: string, title: string) => void;
   /** 多选模式：点击卡片切换选中而非跳转详情 */
@@ -68,7 +71,10 @@ export default function BookCardItem({
       <CoverImage coverPath={book.cover_path} title={book.title} />
       <div className="meta">
         <div className="t">{book.title}</div>
-        <div className="a">{book.author}</div>
+        <div className="a">
+          <span>{book.author || "佚名"}</span>
+          {words != null && <span className="card-words" title={exactWords(words)}>{shortWords(words)}</span>}
+        </div>
         {book.series_name && (
           <div className="series">
             {book.series_name}

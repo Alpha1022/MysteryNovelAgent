@@ -7,6 +7,7 @@ use tauri::{Emitter, Manager, State};
 use tracing::{info, warn};
 
 use mystery_novel_agent::config::AppConfig;
+use mystery_novel_agent::webdav::SyncCancel;
 use mystery_novel_agent::{agent, db, ingestion, merge, spider, utils};
 
 /// 取消返回的固定错误标记（前端据此与真实错误区分）
@@ -109,6 +110,52 @@ pub async fn get_books(
     library_id.as_deref(),
   )
   .map_err(|e| e.to_string())
+}
+
+/// 小批量读取当前书库副本的字数。仅接受本地 ID，缺失或损坏的书返回空值。
+#[tauri::command]
+pub async fn get_word_counts(
+  state: State<'_, Mutex<rusqlite::Connection>>,
+  book_ids: Vec<i64>,
+) -> Result<Vec<(i64, Option<u64>)>, String> {
+  if book_ids.len() > 32 {
+    return Err("字数统计每批最多 32 本".into());
+  }
+  let cfg = AppConfig::load();
+  let lib = cfg.current_library().ok_or("未配置书库")?;
+  let files = {
+    let conn = state.lock().map_err(|e| e.to_string())?;
+    word_count_files(&conn, lib, &book_ids).map_err(|e| e.to_string())?
+  };
+  // 文件读写及章节解析不占用 GUI 数据库锁或异步执行线程。
+  tauri::async_runtime::spawn_blocking(move || {
+    let counter = mystery_novel_agent::book_text::WordCounter::open();
+    files.into_iter().map(|(id, path)| {
+      let count = path.and_then(|p| counter.count(&p)
+        .map_err(|e| warn!("书籍 {id} 字数统计失败: {e}")).ok());
+      (id, count)
+    }).collect()
+  }).await.map_err(|e| e.to_string())
+}
+
+fn word_count_files(
+  conn: &rusqlite::Connection,
+  lib: &mystery_novel_agent::config::LibraryConfig,
+  book_ids: &[i64],
+) -> rusqlite::Result<Vec<(i64, Option<PathBuf>)>> {
+  use rusqlite::OptionalExtension;
+  let mut stmt = conn.prepare(
+    "SELECT library_file FROM books WHERE id = ?1 AND library_id = ?2",
+  )?;
+  book_ids.iter().map(|&id| {
+    let file: Option<String> = stmt.query_row(
+      rusqlite::params![id, lib.id], |r| r.get(0),
+    ).optional()?.flatten();
+    let path = file
+      .filter(|name| !name.contains(['/', '\\', ':', '\0']) && name.to_ascii_lowercase().ends_with(".epub"))
+      .map(|name| lib.path.join(name));
+    Ok((id, path))
+  }).collect()
 }
 
 #[tauri::command]
@@ -497,20 +544,43 @@ pub fn list_fs_dir(path: String) -> Result<Vec<FsEntry>, String> {  let p = Path
 //  WebDav 同步（每书库独立开关；仅手动触发：推送 / 拉取，无自动同步）
 // ============================= //
 
-/// WebDav 同步结果
-#[derive(Serialize)]
-pub struct WebDavSyncReportDto {
-  pub total: usize,
-  pub uploaded: usize,
-  pub downloaded: usize,
-  pub deleted: usize,
-  pub skipped: usize,
-  pub failed: usize,
-  pub books_imported: usize,
-  pub books_updated: usize,
-  pub books_deleted: usize,
-  pub errors: Vec<String>,
+/// 只返回本机 app.log 末尾的同步记录，路径固定，隐藏可能附带的请求地址。
+#[tauri::command]
+pub async fn get_webdav_log() -> Result<Vec<String>, String> {
+  tauri::async_runtime::spawn_blocking(|| {
+    let path = AppConfig::load().database_file().with_file_name("app.log");
+    read_webdav_log(&path).map_err(|e| e.to_string())
+  }).await.map_err(|e| e.to_string())?
 }
+
+fn read_webdav_log(path: &Path) -> std::io::Result<Vec<String>> {
+  use std::io::{Read, Seek, SeekFrom};
+  let mut file = match std::fs::File::open(path) {
+    Ok(file) => file,
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+    Err(e) => return Err(e),
+  };
+  let size = file.metadata()?.len();
+  let limit = 512 * 1024;
+  file.seek(SeekFrom::Start(size.saturating_sub(limit)))?;
+  let mut bytes = Vec::new();
+  file.take(limit).read_to_end(&mut bytes)?;
+  Ok(String::from_utf8_lossy(&bytes).lines().rev()
+    .filter(|line| line.contains("::webdav") || line.contains("WebDav "))
+    .take(300)
+    .map(|line| {
+      let mut text = line.split_whitespace().map(|word| {
+        if word.contains("://") { "[地址已隐藏]" } else { word }
+      }).collect::<Vec<_>>().join(" ");
+      if text.len() > 1200 {
+        text = text.chars().take(400).collect();
+      }
+      text
+    }).collect())
+}
+
+/// WebDav 同步报告直接复用核心层的序列化结构，避免转写时丢失命中数。
+pub type WebDavSyncReportDto = mystery_novel_agent::webdav::SyncReport;
 
 /// WebDav 连接测试（按书库名创建远程子目录 + PROPFIND；保存前即可用草稿值测试）
 #[tauri::command]
@@ -587,42 +657,34 @@ async fn run_webdav_sync(
   let covers_dir = cfg.covers_dir().map_err(|e| e.to_string())?;
   let ctx = mystery_novel_agent::webdav::ensure_ctx(&lib, covers_dir).map_err(|e| e.to_string())?;
 
-  let cancel = task_id
-    .as_deref()
-    .map(|id| register_sync_task(&registry, id))
-    .unwrap_or_default();
+  let task = registry.start(task_id)?;
   let emitter = app;
   let progress = move |p: mystery_novel_agent::webdav::SyncProgress| {
     let _ = emitter.emit("task-progress", &p);
   };
+  let start = std::time::Instant::now();
+  let action = if push { "推送" } else { "拉取" };
+  info!("WebDav 开始{action} [{}]", lib.name);
   let result = if push {
-    mystery_novel_agent::webdav::push_library(&lib.webdav, &ctx, &cancel, progress).await
+    mystery_novel_agent::webdav::push_library(&lib.webdav, &ctx, &task.cancel, progress).await
   } else {
-    mystery_novel_agent::webdav::pull_library(&lib.webdav, &ctx, &cancel, progress).await
+    mystery_novel_agent::webdav::pull_library(&lib.webdav, &ctx, &task.cancel, progress).await
   };
-  finish_sync_task(&registry, task_id.as_deref());
+  let elapsed = start.elapsed().as_secs_f64();
+  match &result {
+    Ok(r) => info!(
+      "WebDav {action}结束 [{}]，耗时 {elapsed:.1} 秒，重试 {} 次，失败 {}，命中 {}（云端 {}）",
+      lib.name, r.retries, r.failed, r.cache_hits, r.manifest_hits
+    ),
+    Err(e) => warn!("WebDav {action}中止 [{}]，耗时 {elapsed:.1} 秒，{e}", lib.name),
+  }
   match result {
-    Ok(r) => Ok(report_to_dto(r)),
+    Ok(r) => Ok(r),
     Err(e) if e.to_string() == "已取消" => Err(CANCELLED_MSG.into()),
     Err(e) => Err(format!(
       "{}失败: {e}",
       if push { "同步到云端" } else { "从云端同步" }
     )),
-  }
-}
-
-fn report_to_dto(r: mystery_novel_agent::webdav::SyncReport) -> WebDavSyncReportDto {
-  WebDavSyncReportDto {
-    total: r.total,
-    uploaded: r.uploaded,
-    downloaded: r.downloaded,
-    deleted: r.deleted,
-    skipped: r.skipped,
-    failed: r.failed,
-    books_imported: r.books_imported,
-    books_updated: r.books_updated,
-    books_deleted: r.books_deleted,
-    errors: r.errors,
   }
 }
 
@@ -1173,52 +1235,53 @@ pub fn cancel_task(registry: State<'_, TaskRegistry>, task_id: String) -> bool {
   }
 }
 
-/// WebDav 同步任务注册表：task_id → 取消令牌
-///
-/// 与导入 TaskRegistry 分离：同步令牌为 webdav::SyncCancel（核心层自包含，
-/// 不与导入的 ingestion::CancelToken 互相依赖）
+/// 书架与设置共用一个同步任务，防止同时推拉覆盖对方的文件、快照或缓存。
 #[derive(Default)]
-pub struct SyncTaskRegistry(Mutex<HashMap<String, mystery_novel_agent::webdav::SyncCancel>>);
+pub struct SyncTaskRegistry(Mutex<Option<ActiveSync>>);
 
-/// 注册同步任务并返回其取消令牌
-fn register_sync_task(
-  registry: &SyncTaskRegistry,
-  id: &str,
-) -> mystery_novel_agent::webdav::SyncCancel {
-  let token = mystery_novel_agent::webdav::SyncCancel::new();
-  registry
-    .0
-    .lock()
-    .unwrap_or_else(|e| e.into_inner())
-    .insert(id.to_string(), token.clone());
-  token
+struct ActiveSync {
+  id: Option<String>,
+  cancel: SyncCancel,
 }
 
-/// 同步任务结束后注销
-fn finish_sync_task(registry: &SyncTaskRegistry, id: Option<&str>) {
-  if let Some(id) = id {
-    registry
-      .0
-      .lock()
-      .unwrap_or_else(|e| e.into_inner())
-      .remove(id);
-  }
+struct SyncTask<'a> {
+  registry: &'a SyncTaskRegistry,
+  cancel: SyncCancel,
 }
 
-/// 打断一个进行中的 WebDav 同步任务
-#[tauri::command]
-pub fn cancel_sync_task(
-  registry: State<'_, SyncTaskRegistry>,
-  task_id: String,
-) -> bool {
-  let guard = registry.0.lock().unwrap_or_else(|e| e.into_inner());
-  match guard.get(&task_id) {
-    Some(token) => {
-      token.cancel();
-      true
+impl SyncTaskRegistry {
+  fn start(&self, id: Option<String>) -> Result<SyncTask<'_>, String> {
+    let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+    if active.is_some() {
+      return Err("已有 WebDAV 同步正在进行，请等当前任务结束再试".into());
     }
-    None => false,
+    let cancel = SyncCancel::new();
+    *active = Some(ActiveSync { id, cancel: cancel.clone() });
+    Ok(SyncTask { registry: self, cancel })
   }
+
+  fn cancel(&self, id: &str) -> bool {
+    let active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+    match active.as_ref() {
+      Some(task) if task.id.as_deref() == Some(id) => {
+        task.cancel.cancel();
+        true
+      }
+      _ => false,
+    }
+  }
+}
+
+impl Drop for SyncTask<'_> {
+  fn drop(&mut self) {
+    *self.registry.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+  }
+}
+
+/// 打断一个进行中的 WebDAV 同步任务。
+#[tauri::command]
+pub fn cancel_sync_task(registry: State<'_, SyncTaskRegistry>, task_id: String) -> bool {
+  registry.cancel(&task_id)
 }
 
 /// GUI 搜索页：claspclub 分页搜索（pageSize=5，按豆瓣评分排序，结果含简介/封面）
@@ -1647,6 +1710,13 @@ fn release_cover_files(conn: &rusqlite::Connection, paths: Vec<String>, covers_d
 
 /// 启动清扫：删除封面缓存目录中无任何引用登记的文件（历史版本遗留的孤儿文件）
 pub fn cleanup_covers_dir(conn: &rusqlite::Connection, dir: &Path) {
+  // 同步中断时，已下载的封面尚未被数据库引用。启用 WebDAV 的书库在完整拉取
+  // 成功后才做批量清扫，避免启动/退出时清掉可续传的文件（移动端共用封面目录）。
+  let cfg = AppConfig::load();
+  let shared = cfg.covers_path.is_some() || mystery_novel_agent::config::data_dir_override().is_some();
+  if cfg.libraries.iter().any(|l| l.webdav.enabled && (shared || l.path.join("covers") == dir)) {
+    return;
+  }
   let Ok(entries) = std::fs::read_dir(dir) else {
     return;
   };
@@ -4154,8 +4224,68 @@ pub async fn save_book_review(
 mod tests {
   use super::*;
 
+  #[test]
+  fn only_one_sync_can_run_until_cancellation_finishes() {
+    let registry = SyncTaskRegistry::default();
+    let first = registry.start(Some("shelf".into())).unwrap();
+    assert!(registry.start(Some("settings".into())).is_err());
+    assert!(!registry.cancel("other"));
+    assert!(!first.cancel.is_cancelled());
+    assert!(registry.cancel("shelf"));
+    assert!(first.cancel.is_cancelled());
+    assert!(registry.start(None).is_err());
+    drop(first);
+    let _second = registry.start(None).unwrap();
+    assert!(registry.start(Some("other".into())).is_err());
+  }
+
+  #[test]
+  fn sync_log_shows_recent_events_without_other_app_entries_or_urls() {
+    let path = std::env::temp_dir().join(format!("mna-log-{}.txt", std::process::id()));
+    std::fs::write(&path, "INFO unrelated data\nWARN app::webdav HTTP 503 https://host/secret\nINFO WebDav 完成\n").unwrap();
+    let rows = read_webdav_log(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(rows, ["INFO WebDav 完成", "WARN app::webdav HTTP 503 [地址已隐藏]"]);
+  }
+
+  #[test]
+  fn webdav_report_serializes_local_and_cloud_hits_for_gui() {
+    let report: WebDavSyncReportDto = mystery_novel_agent::webdav::SyncReport {
+      cache_hits: 9,
+      manifest_hits: 6,
+      cache_warnings: vec!["清单保存失败".into()],
+      ..Default::default()
+    };
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["cache_hits"], 9);
+    assert_eq!(json["manifest_hits"], 6);
+    assert_eq!(json["cache_warnings"][0], "清单保存失败");
+  }
+
   fn mem_db() -> rusqlite::Connection {
     db::open_db(":memory:").unwrap()
+  }
+
+  #[test]
+  fn word_counts_resolve_only_current_library_copies() {
+    let conn = mem_db();
+    let lib: mystery_novel_agent::config::LibraryConfig =
+      serde_json::from_value(serde_json::json!({"id": "home", "path": "library"})).unwrap();
+    let mut ids = Vec::new();
+    for (name, library) in [
+      ("first.epub", "home"), ("other.epub", "away"), ("../outside.epub", "home"),
+      (r"..\outside.epub", "home"), ("book.txt", "home"),
+    ] {
+      let id = db::insert_book(&conn, name, "", "推理小说", "original.epub", "[]").unwrap();
+      conn.execute("UPDATE books SET library_file = ?1, library_id = ?2 WHERE id = ?3",
+        rusqlite::params![name, library, id]).unwrap();
+      ids.push(id);
+    }
+    ids.push(-1);
+    let files = word_count_files(&conn, &lib, &ids).unwrap();
+    assert_eq!(files[0], (ids[0], Some(lib.path.join("first.epub"))));
+    assert_eq!(files.len(), ids.len());
+    assert!(files[1..].iter().all(|(_, path)| path.is_none()));
   }
 
   #[test]

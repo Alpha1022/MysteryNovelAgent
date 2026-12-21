@@ -23,6 +23,16 @@ import type {
   WebDavReport,
 } from "../types";
 
+/** 本机最近的 WebDAV 同步日志，新的记录在前。 */
+export function getWebDavLog(): Promise<string[]> {
+  return invoke("get_webdav_log");
+}
+
+/** 分批请求书库副本的正文字数。 */
+export function getWordCounts(bookIds: number[]): Promise<Array<[number, number | null]>> {
+  return invoke("get_word_counts", { bookIds });
+}
+
 export function getBooks(
   status: string | null,
   search: string | null,

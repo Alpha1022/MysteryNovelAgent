@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { formatWebDavReport } from "../utils/webdavReport";
 import {
   addLibrary,
   cancelSyncTask,
@@ -7,6 +8,7 @@ import {
   deleteLibrary,
   getConfig,
   getSettings,
+  getWebDavLog,
   recoverCovers,
   resetLlmUsage,
   saveLibrary,
@@ -35,9 +37,15 @@ type LibDraft = LibraryProfile & { __draft?: boolean };
 
 let providerSeq = 0;
 
-type Tab = "library" | "llm" | "webdav" | "network";
+const SETTINGS_TABS = [
+  ["library", "书库"],
+  ["llm", "LLM"],
+  ["webdav", "WebDAV"],
+  ["network", "网络"],
+] as const;
+type Tab = (typeof SETTINGS_TABS)[number][0];
 
-/** 配置弹窗：左侧 书库 / LLM 选项卡；各组内多个条目以并列子选项卡切换 */
+/** 设置弹窗。窄屏时分类放在顶部，子标签切换当前书库或服务商。 */
 export default function SettingsModal({ onClose }: { onClose: () => void }) {
   const { confirm, confirmElement } = useConfirm();
   const [tab, setTab] = useState<Tab>("library");
@@ -103,6 +111,7 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
   const [provSel, setProvSel] = useState(0);
   // WebDav 页签选中的书库
   const [webdavSelId, setWebdavSelId] = useState<string | null>(null);
+  const [davDrafts, setDavDrafts] = useState<Record<string, WebDavCfg>>({});
 
   useEffect(() => {
     let cancelled = false;
@@ -290,7 +299,8 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
 
   // ---- 书库子选项卡 ----
 
-  const draftOf = (lib: LibDraft): LibDraft => drafts[lib.id] ?? lib;
+  const draftOf = (lib: LibDraft): LibDraft =>
+    drafts[lib.id] ? { ...drafts[lib.id], webdav: lib.webdav } : lib;
   const patchDraft = (lib: LibDraft, p: Partial<LibDraft>) =>
     setDrafts((prev) => ({ ...prev, [lib.id]: { ...draftOf(lib), ...p } }));
   const clearDraft = (id: string) =>
@@ -337,22 +347,17 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
     return saved.find((l) => l.id === currentLib) ?? saved[0] ?? null;
   })();
 
-  /** 直接修补某书库的 WebDav 配置（独立于书库草稿） */
-  const patchWebdav = (id: string, p: Partial<WebDavCfg>) =>
-    setLibraries((prev) =>
-      prev.map((l) => {
-        if (l.id !== id) return l;
-        // 兼容旧配置缺 webdav 段的情况
-        const base: WebDavCfg = l.webdav ?? {
-          enabled: false,
-          url: "",
-          username: "",
-          password: "",
-          remote_dir: "",
-        };
-        return { ...l, webdav: { ...base, ...p } };
-      }),
-    );
+  // 两个标签各自保存草稿。修改连接不会清空未保存的书库标题或主题，反之亦然。
+  const saveDavDraft = (id: string, list: LibraryProfile[]) => {
+    const updated = list.find((l) => l.id === id);
+    if (!updated) return;
+    setLibraries((prev) => prev.map((l) => l.id === id ? updated : l));
+    setDavDrafts((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  };
 
   const onLibChanged = (list: LibDraft[], libId?: string, newCurrent?: string) => {
     setLibraries(list);
@@ -370,40 +375,26 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
   const provider = providers[provIdx] ?? null;
 
   return (
-    <div className="modal-overlay">
-      <div className="modal settings-modal">
-        <div className="settings-tabs">
-          <button
-            className={`settings-tab ${tab === "library" ? "active" : ""}`}
-            onClick={() => setTab("library")}
-          >
-            书 库
-          </button>
-          <button
-            className={`settings-tab ${tab === "llm" ? "active" : ""}`}
-            onClick={() => setTab("llm")}
-          >
-            LLM
-          </button>
-          <button
-            className={`settings-tab ${tab === "webdav" ? "active" : ""}`}
-            onClick={() => setTab("webdav")}
-          >
-            WebDav
-          </button>
-          <button
-            className={`settings-tab ${tab === "network" ? "active" : ""}`}
-            onClick={() => setTab("network")}
-          >
-            网络
-          </button>
+    <div className="modal-overlay settings-overlay">
+      <div className="modal settings-modal" role="dialog" aria-modal="true" aria-label="设置">
+        <div className="settings-tabs" role="group" aria-label="设置分类">
+          {SETTINGS_TABS.map(([id, label]) => (
+            <button
+              key={id}
+              className={`settings-tab ${tab === id ? "active" : ""}`}
+              aria-pressed={tab === id}
+              onClick={() => setTab(id)}
+            >
+              {label}
+            </button>
+          ))}
           <span className="bulk-flex" />
-          <button className="chat-close" onClick={onClose} title="关闭">
+          <button className="chat-close" onClick={onClose} aria-label="关闭设置" title="关闭">
             ×
           </button>
         </div>
 
-        <div className="settings-body">
+        <div className="settings-body" key={tab}>
           {loading ? (
             <div className="state">加载中…</div>
           ) : tab === "library" ? (
@@ -457,22 +448,25 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
               )}
             </>
           ) : tab === "network" ? (
-            <div className="provider-card">
-              <h3>网络设置</h3>
-              <label className="check-row">
-                <input
-                  type="checkbox"
-                  checked={useSystemProxy}
-                  disabled={networkSaving}
-                  onChange={(event) => {
-                    setUseSystemProxy(event.target.checked);
-                    setNetworkSaved(false);
-                  }}
-                />
-                使用系统代理
-              </label>
+            <div className="provider-card proxy-settings">
+              <div className="webdav-head">
+                <h3>使用系统代理</h3>
+                <label className="switch">
+                  <input
+                    type="checkbox"
+                    aria-label="使用系统代理"
+                    checked={useSystemProxy}
+                    disabled={networkSaving}
+                    onChange={(event) => {
+                      setUseSystemProxy(event.target.checked);
+                      setNetworkSaved(false);
+                    }}
+                  />
+                  <span className="switch-slider" />
+                </label>
+              </div>
               <p className="form-hint">
-                默认关闭，直接连接网络。开启后使用系统或环境变量配置的代理，适用于封面、在线资料、AI 和 WebDAV。保存后对新请求生效。
+                关闭时直连网络。开启后，封面、在线资料、AI 和 WebDAV 请求将使用系统或环境变量中的代理。保存后对新请求生效。
               </p>
               {networkError && <div className="modal-error">{networkError}</div>}
               <button className="btn primary" disabled={networkSaving} onClick={async () => {
@@ -503,28 +497,23 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
                     onClick={() => setWebdavSelId(l.id)}
                   >
                     {l.title || "未命名"}
-                    {l.webdav?.enabled && <span className="subtab-dot">●</span>}
+                    {(davDrafts[l.id] ?? l.webdav)?.enabled && <span className="subtab-dot">●</span>}
                   </button>
                 ))}
               </div>
-
-              {libError && <div className="modal-error">{libError}</div>}
 
               {selectedWebdavLib ? (
                 <WebDavPanel
                   key={selectedWebdavLib.id}
                   lib={selectedWebdavLib}
+                  draft={davDrafts[selectedWebdavLib.id]}
                   isCurrent={selectedWebdavLib.id === currentLib}
-                  onPatch={(p) => patchWebdav(selectedWebdavLib.id, p)}
-                  onError={setLibError}
-                  onSaved={(list) => {
-                    setLibraries(list);
-                    clearDraft(selectedWebdavLib.id);
-                  }}
+                  onChange={(wd) => setDavDrafts((prev) => ({ ...prev, [selectedWebdavLib.id]: wd }))}
+                  onSaved={(list) => saveDavDraft(selectedWebdavLib.id, list)}
                 />
               ) : (
                 <div className="form-hint">
-                  尚无已保存的书库，请先在「书库」页签创建
+                  尚无已保存的书库，请先在「书库」标签创建
                 </div>
               )}
             </>
@@ -740,12 +729,12 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
                       {usage.map((u) => (
                         <tr key={u.model}>
                           <td>{u.model}</td>
-                          <td>{u.calls}</td>
-                          <td>{u.prompt_tokens.toLocaleString()}</td>
-                          <td>{u.completion_tokens.toLocaleString()}</td>
-                          <td className="total">{u.total_tokens.toLocaleString()}</td>
-                          <td>{fmtCost(u.cost)}</td>
-                          <td>{u.last_used ?? "—"}</td>
+                          <td data-label="调用">{u.calls}</td>
+                          <td data-label="输入">{u.prompt_tokens.toLocaleString()}</td>
+                          <td data-label="输出">{u.completion_tokens.toLocaleString()}</td>
+                          <td data-label="总计" className="total">{u.total_tokens.toLocaleString()}</td>
+                          <td data-label="预估成本">{fmtCost(u.cost)}</td>
+                          <td data-label="最近使用">{u.last_used ?? "—"}</td>
                         </tr>
                       ))}
                       <tr className="usage-total-row">
@@ -753,8 +742,8 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
                         <td>—</td>
                         <td>—</td>
                         <td>—</td>
-                        <td className="total">{usageTotalTokens.toLocaleString()}</td>
-                        <td>{fmtCost(usageTotalCost)}</td>
+                        <td data-label="总计" className="total">{usageTotalTokens.toLocaleString()}</td>
+                        <td data-label="预估成本">{fmtCost(usageTotalCost)}</td>
                         <td>—</td>
                       </tr>
                     </tbody>
@@ -795,8 +784,9 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
                         return (
                           <tr key={model}>
                             <td>{model}</td>
-                            <td>
+                            <td data-label="输入价">
                               <input
+                                aria-label={model + " 输入价"}
                                 type="number"
                                 min={0}
                                 step={0.1}
@@ -811,8 +801,9 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
                                 disabled={saving}
                               />
                             </td>
-                            <td>
+                            <td data-label="输出价">
                               <input
+                                aria-label={model + " 输出价"}
                                 type="number"
                                 min={0}
                                 step={0.1}
@@ -851,23 +842,38 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
 /** WebDav 同步页签面板：启用开关 + 服务器地址 + 凭据 + 测试连接 / 保存 / 同步到云端 / 从云端同步 */
 function WebDavPanel({
   lib,
+  draft,
   isCurrent,
-  onPatch,
-  onError,
+  onChange,
   onSaved,
 }: {
   lib: LibraryProfile;
-  /** 是否当前书库（同步仅对当前书库生效） */
+  draft?: WebDavCfg;
   isCurrent: boolean;
-  onPatch: (p: Partial<WebDavCfg>) => void;
-  onError: (msg: string | null) => void;
+  onChange: (wd: WebDavCfg) => void;
   onSaved: (list: LibraryProfile[]) => void;
 }) {
-  const wd = lib.webdav;
+  const wd = draft ?? lib.webdav;
+  const [connectionOpen, setConnectionOpen] = useState(() =>
+    !window.matchMedia("(max-width: 720px)").matches || !wd.url || !wd.username || !wd.password,
+  );
+  const [failure, setFailure] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
   // 当前执行中的动作（互斥；各按钮独立提示，避免"测试连接"把"同步"也变忙碌）
   const [task, setTask] = useState<null | "test" | "save" | "push" | "pull">(null);
   const [testOk, setTestOk] = useState<boolean | null>(null);
   const [report, setReport] = useState<WebDavReport | null>(null);
+  const [logOpen, setLogOpen] = useState(false);
+  const [logLines, setLogLines] = useState<string[] | null>(null);
+  const [logRevision, setLogRevision] = useState(0);
+  useEffect(() => {
+    if (!logOpen) return;
+    let cancelled = false;
+    getWebDavLog()
+      .then((lines) => { if (!cancelled) setLogLines(lines); })
+      .catch(() => { if (!cancelled) setLogLines(["无法读取本机同步日志"]); });
+    return () => { cancelled = true; };
+  }, [logOpen, logRevision, task]);
   // 最近一次同步的方向（结果文案区分推送/拉取）
   const [lastDir, setLastDir] = useState<"push" | "pull" | null>(null);
   // 同步实时进度（task-progress 事件中 phase 以 webdav- 开头的负载）与任务标识
@@ -887,32 +893,36 @@ function WebDavPanel({
   const patch = (p: Partial<WebDavCfg>) => {
     setTestOk(null);
     setReport(null);
-    onPatch(p);
+    setSaved(false);
+    setFailure(null);
+    onChange({ ...wd, ...p });
   };
 
   /** 保存当前配置（同步前自动调用；不改动 task 状态） */
   const doSave = async (): Promise<boolean> => {
-    onError(null);
+    setFailure(null);
     try {
-      const list = await saveLibrary(lib);
+      const list = await saveLibrary({ ...lib, webdav: wd });
       onSaved(list);
       return true;
     } catch (e) {
-      onError(String(e));
+      setFailure(String(e));
       return false;
     }
   };
 
   const onTest = async () => {
     setTask("test");
-    onError(null);
+    setSaved(false);
+    setReport(null);
+    setFailure(null);
     setTestOk(null);
     try {
       await webdavTest(wd, lib.name);
       setTestOk(true);
     } catch (e) {
       setTestOk(false);
-      onError(String(e));
+      setFailure(String(e));
     } finally {
       setTask(null);
     }
@@ -920,7 +930,9 @@ function WebDavPanel({
 
   const onSave = async () => {
     setTask("save");
-    await doSave();
+    setReport(null);
+    setTestOk(null);
+    setSaved(await doSave());
     setTask(null);
   };
 
@@ -928,6 +940,8 @@ function WebDavPanel({
   const onSync = async (dir: "push" | "pull") => {
     setTask(dir);
     setLastDir(dir);
+    setSaved(false);
+    setTestOk(null);
     setReport(null);
     setSyncPhase(null);
     if (await doSave()) {
@@ -939,8 +953,9 @@ function WebDavPanel({
             ? await webdavPush(lib.id, taskId)
             : await webdavPull(lib.id, taskId),
         );
+        if (dir === "pull") window.dispatchEvent(new CustomEvent("mna:library-refresh"));
       } catch (e) {
-        onError(String(e));
+        setFailure(String(e));
       }
     }
     setTask(null);
@@ -958,15 +973,15 @@ function WebDavPanel({
     <div className="webdav-panel">
       <div className="webdav-head">
         <div className="webdav-head-text">
-          <div className="webdav-title">WebDav 同步</div>
+          <div className="webdav-title">WebDAV 同步</div>
           <div className="webdav-sub">
-            手动推拉双向覆盖（坚果云 / NextCloud 等）：同步到云端 = 本地完整覆盖云端，
-            从云端同步 = 云端完整覆盖本地；仅在点击按钮时执行，无自动同步
+            仅手动同步当前书库，支持坚果云和 Nextcloud。
           </div>
         </div>
         <label className="switch" title={wd.enabled ? "点击停用同步" : "点击启用同步"}>
           <input
             type="checkbox"
+            aria-label="启用 WebDAV 同步"
             checked={wd.enabled}
             onChange={(e) => patch({ enabled: e.target.checked })}
             disabled={busy}
@@ -977,55 +992,67 @@ function WebDavPanel({
 
       {wd.enabled && (
         <>
-          <label className="modal-label">
-            服务器地址
-            <input
-              value={wd.url}
-              placeholder="https://dav.jianguoyun.com/dav/"
-              onChange={(e) => patch({ url: e.target.value })}
-              disabled={busy}
-            />
-          </label>
-          <div className="webdav-row">
+          <details
+            className="dav-connection"
+            open={connectionOpen}
+            onToggle={(e) => setConnectionOpen(e.currentTarget.open)}
+          >
+            <summary>连接设置</summary>
             <label className="modal-label">
-              账号
+              服务器地址
               <input
-                value={wd.username}
-                onChange={(e) => patch({ username: e.target.value })}
+                inputMode="url"
+                autoCapitalize="none"
+                spellCheck={false}
+                value={wd.url}
+                placeholder="https://dav.jianguoyun.com/dav/"
+                onChange={(e) => patch({ url: e.target.value })}
                 disabled={busy}
               />
             </label>
-            <label className="modal-label">
-              密码（应用专用密码）
-              <input
-                type="password"
-                value={wd.password}
-                onChange={(e) => patch({ password: e.target.value })}
-                disabled={busy}
-              />
-            </label>
-            <label className="modal-label">
-              远程目录
-              <input
-                value={wd.remote_dir}
-                placeholder="mystery-novel-agent"
-                onChange={(e) => patch({ remote_dir: e.target.value })}
-                disabled={busy}
-              />
-            </label>
-          </div>
+            <div className="webdav-row">
+              <label className="modal-label">
+                账号
+                <input
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  value={wd.username}
+                  onChange={(e) => patch({ username: e.target.value })}
+                  disabled={busy}
+                />
+              </label>
+              <label className="modal-label">
+                应用专用密码
+                <input
+                  type="password"
+                  value={wd.password}
+                  onChange={(e) => patch({ password: e.target.value })}
+                  disabled={busy}
+                />
+              </label>
+              <label className="modal-label">
+                远程目录
+                <input
+                  value={wd.remote_dir}
+                  placeholder="mystery-novel-agent"
+                  onChange={(e) => patch({ remote_dir: e.target.value })}
+                  disabled={busy}
+                />
+              </label>
+            </div>
+          </details>
 
           {/* 远端位置预览：{远程目录}/{书库名}，同名书库自动对齐匹配 */}
           {wd.url.trim() && /^[A-Za-z0-9_]+$/.test(lib.name) && (
             <div className="form-hint webdav-path">
-              远端位置：{wd.url.trim().replace(/\/+$/, "")}
-              {wd.remote_dir.trim() ? `/${wd.remote_dir.trim().replace(/^\/+|\/+$/g, "")}` : ""}
-              /{lib.name}
-              <br />
-              同步内容：EPUB + covers 封面 + 数据库（内容一致自动跳过，多出的文件与书籍按覆盖方向删除）
+              <span>远端位置</span>
+              <code>{wd.url.trim().replace(/\/+$/, "")}{wd.remote_dir.trim() ? `/${wd.remote_dir.trim().replace(/^\/+|\/+$/g, "")}` : ""}/{lib.name}</code>
             </div>
           )}
 
+          <div className="dav-overwrite-hint">
+            推送会用本机书库覆盖云端，拉取会用云端书库覆盖本机。目标端多出的书籍和书评会被删除。
+          </div>
           <div className="webdav-actions">
             <button
               className="btn small"
@@ -1051,7 +1078,7 @@ function WebDavPanel({
                   : "仅允许同步当前书库（请先在「书库」页签切换到该书库）"
               }
             >
-              {task === "push" ? "推送中…" : "同步到云端"}
+              <span aria-hidden="true">↑ </span>{task === "push" ? "推送中…" : "同步到云端"}
             </button>
             <button
               className="btn small primary"
@@ -1063,7 +1090,7 @@ function WebDavPanel({
                   : "仅允许同步当前书库（请先在「书库」页签切换到该书库）"
               }
             >
-              {task === "pull" ? "拉取中…" : "从云端同步"}
+              <span aria-hidden="true">↓ </span>{task === "pull" ? "拉取中…" : "从云端同步"}
             </button>
           </div>
 
@@ -1108,33 +1135,36 @@ function WebDavPanel({
 
           {/* 状态行独立于按钮排布，避免出现/消失引起按钮位置跳动 */}
           {testOk === true && <div className="webdav-status ok">✓ 连接成功</div>}
-          {testOk === false && <div className="webdav-status bad">✕ 连接失败（详见错误信息）</div>}
           {report && (
-            <div className={`webdav-status ${report.failed > 0 ? "bad" : "ok"}`}>
-              {lastDir === "push"
-                ? `推送完成：本地 ${report.total} 本，上传 ${report.uploaded}，删除云端多余 ${report.deleted}，跳过 ${report.skipped}`
-                : `拉取完成：云端 ${report.total} 本，下载 ${report.downloaded}，删除本地多余 ${report.deleted}，跳过 ${report.skipped}`}
-              ，缓存命中 {report.cache_hits} 个文件（含封面）
-              {(report.books_imported > 0 ||
-                report.books_updated > 0 ||
-                report.books_deleted > 0) &&
-                `；数据库：入库 ${report.books_imported}，覆盖 ${report.books_updated}，移除 ${report.books_deleted}`}
-              {report.failed > 0 ? `，失败 ${report.failed}` : ""}
-              {report.errors.length > 0
-                ? `；${report.errors[0]}${
-                    report.errors.length > 1
-                      ? `（等 ${report.errors.length} 条错误，详见日志）`
-                      : ""
-                  }`
-                : ""}
+            <div role="status" className={`webdav-status ${report.failed > 0 ? "bad" : "ok"}`}>
+              {formatWebDavReport(lastDir ?? "pull", report)}
             </div>
           )}
           <div className="form-hint">
-            凭据保存在本机 config.toml；同步会先自动保存当前配置，且仅对当前书库生效。
-            「从云端同步」将以云端为准覆盖本地，本地多出的书籍（含短评/书评）会被移除，请谨慎操作。
+            同步前自动保存配置。凭据保存在本机 config.toml。
+            {!isCurrent && "要同步这个书库，请先将它设为当前书库。"}
           </div>
         </>
       )}
+      {!wd.enabled && draft && (
+        <button className="btn small primary" disabled={busy} onClick={onSave}>
+          {task === "save" ? "保存中…" : "保存停用设置"}
+        </button>
+      )}
+      {saved && <div role="status" className="webdav-status ok">{wd.enabled ? "连接设置已保存" : "已停用 WebDAV，保留连接设置"}</div>}
+      {failure && <div role="alert" className="webdav-status bad">{testOk === false && "连接失败，"}{failure}</div>}
+      <div className="dav-log">
+        <button className="btn small" aria-expanded={logOpen} onClick={() => setLogOpen((v) => !v)}>
+          {logOpen ? "收起同步日志" : "查看同步日志"}
+        </button>
+        {logOpen && (
+          <>
+            <button className="btn small" onClick={() => setLogRevision((n) => n + 1)}>刷新</button>
+            <div className="form-hint">最多显示本机最近 300 条同步记录，最新的在前。</div>
+            <pre tabIndex={0}>{logLines === null ? "正在读取…" : logLines.length ? logLines.join("\n") : "本机暂无同步记录"}</pre>
+          </>
+        )}
+      </div>
     </div>
   );
 }
@@ -1390,7 +1420,7 @@ function LibraryCard({
       </div>
 
       <label className="modal-label">
-        书库名（仅大小写字母 / 数字 / 下划线，本地唯一；WebDav 远程子目录按其命名）
+        书库名
         <input
           value={draft.name}
           placeholder="my_library"
@@ -1398,6 +1428,7 @@ function LibraryCard({
           disabled={busy}
           className={draft.name && !/^[A-Za-z0-9_]+$/.test(draft.name) ? "invalid" : ""}
         />
+        <span className="lib-name-hint">使用字母、数字或下划线，名称须唯一。WebDAV 用它命名远端目录。</span>
       </label>
 
       <label className="modal-label">
@@ -1409,9 +1440,9 @@ function LibraryCard({
         />
       </label>
 
-      <label className="modal-label">
+      <div className="modal-label">
         <div className="label-row">
-          <span>路径</span>
+          <span>书库路径</span>
           <button
             className="link-btn small-link"
             onClick={() => setPathDialog(true)}
@@ -1420,11 +1451,11 @@ function LibraryCard({
             修改路径…
           </button>
         </div>
-        <input value={draft.path} readOnly placeholder="尚未设置路径" />
-      </label>
+        <div className="library-path" tabIndex={0}>{draft.path || "尚未设置路径"}</div>
+      </div>
 
       <div className="modal-label">
-        主题（点击预设即应用成套配色；亦可用取色器逐项自定义）
+        主题配色
         <div className="preset-row">
           {THEME_PRESETS.map((p) => (
             <button
@@ -1439,41 +1470,46 @@ function LibraryCard({
             </button>
           ))}
         </div>
-        <div className="color-grid">
-          {THEME_FIELDS.map((f) => {
-            const v = (draft.theme as Record<string, string | null | undefined>)[f.key as string] ?? "";
-            return (
-              <div key={f.key} className="color-row">
-                <span
-                  className="color-block"
-                  style={{ background: /^#[0-9a-fA-F]{3,8}$/.test(v) ? v : "transparent" }}
-                >
+        <details className="theme-custom" open={!window.matchMedia("(max-width: 720px)").matches}>
+          <summary>自定义颜色</summary>
+          <div className="color-grid">
+            {THEME_FIELDS.map((f) => {
+              const v = (draft.theme as Record<string, string | null | undefined>)[f.key as string] ?? "";
+              return (
+                <div key={f.key} className="color-row">
+                  <span
+                    className="color-block"
+                    style={{ background: /^#[0-9a-fA-F]{3,8}$/.test(v) ? v : "transparent" }}
+                  >
+                    <input
+                      type="color"
+                      className="color-picker"
+                      value={/^#[0-9a-fA-F]{6}$/.test(v) ? v : "#000000"}
+                      onChange={(e) => patchTheme(f.key as string, e.target.value)}
+                      disabled={busy}
+                      title={`${f.label}（取色器）`}
+                    />
+                  </span>
+                  <span className="color-label">{f.label}</span>
                   <input
-                    type="color"
-                    className="color-picker"
-                    value={/^#[0-9a-fA-F]{6}$/.test(v) ? v : "#000000"}
+                    className="color-hex"
+                    aria-label={f.label + " 色值"}
+                    value={v}
+                    placeholder="#c9a86a"
                     onChange={(e) => patchTheme(f.key as string, e.target.value)}
                     disabled={busy}
-                    title={`${f.label}（取色器）`}
                   />
-                </span>
-                <span className="color-label">{f.label}</span>
-                <input
-                  className="color-hex"
-                  value={v}
-                  placeholder="#c9a86a"
-                  onChange={(e) => patchTheme(f.key as string, e.target.value)}
-                  disabled={busy}
-                />
-              </div>
-            );
-          })}
-        </div>
+                </div>
+              );
+            })}
+          </div>
+        </details>
       </div>
 
       <label className="modal-label">
-        固定标签（逗号分隔，导入时自动添加）
+        固定标签（导入时自动添加）
         <input
+          placeholder="多个标签用逗号分隔"
           value={draft.default_tags.join(", ")}
           onChange={(e) =>
             onPatch({ default_tags: e.target.value.split(/[,，]/) })

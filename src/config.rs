@@ -17,6 +17,14 @@ pub fn data_dir_override() -> Option<&'static PathBuf> {
   DATA_DIR_OVERRIDE.get()
 }
 
+/// 可重建的设备本地缓存，不随书库快照上传。
+pub(crate) fn cache_dir() -> Option<PathBuf> {
+  data_dir_override()
+    .map(|p| p.join("cache"))
+    .or_else(dirs::cache_dir)
+    .map(|p| p.join("mystery-novel-agent"))
+}
+
 /// 运行时临时目录（覆盖生效时使用其 cache 子目录；Android 上 /tmp 不可写）
 pub fn temp_dir() -> PathBuf {
   match DATA_DIR_OVERRIDE.get() {

@@ -21,6 +21,8 @@ import { startReviewChat } from "../utils/reviewChat";
 import StatusBadge from "../components/StatusBadge";
 import SourcesModal from "../components/SourcesModal";
 import { useConfirm } from "../components/ConfirmDialog";
+import { useWordCounts } from "../utils/useWordCounts";
+import { exactWords } from "../utils/wordCounts";
 
 export default function BookDetailPage() {
   const { confirm, confirmElement } = useConfirm();
@@ -41,6 +43,7 @@ export default function BookDetailPage() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [reviewEditing, setReviewEditing] = useState(false);
   const [refresh, setRefresh] = useState(0);
+  const words = useWordCounts(Number.isFinite(bookId) ? [bookId] : [], refresh).get(bookId);
   const [llmReady, setLlmReady] = useState<boolean | null>(null);
 
   useEffect(() => {
@@ -223,7 +226,12 @@ export default function BookDetailPage() {
         </div>
         <div>
           <h1 className="detail-title">{book.title}</h1>
-          <div className="detail-author">{book.author || "佚名"}</div>
+          <div className="detail-author">
+            <span>{book.author || "佚名"}</span>
+            <span className="detail-words" title="按 EPUB 正文统计，忽略标点和空白">
+              {words === undefined ? "字数统计中…" : words === null ? "字数未知" : exactWords(words)}
+            </span>
+          </div>
           <div className="detail-badges">
             <StatusBadge status={book.status} onChange={onStatusChange} />
             {book.series_name && (

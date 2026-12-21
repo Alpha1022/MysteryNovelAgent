@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { formatWebDavReport } from "../utils/webdavReport";
 import {
   analyzeEpub,
   cancelSyncTask,
@@ -21,6 +22,9 @@ import type { BookCard, EpubPreview, ImportResult, TaskProgressEvent } from "../
 import { getConfig } from "../api/tauri";
 import { pickDirectory, pickEpub } from "../api/picker";
 import BookCardItem from "../components/BookCard";
+import WordSummary from "../components/WordSummary";
+import { useWordCounts } from "../utils/useWordCounts";
+import { compareWords } from "../utils/wordCounts";
 import SearchBar from "../components/SearchBar";
 import StateView from "../components/StateView";
 import AddBookModal, { ensureMysteryTag } from "../components/AddBookModal";
@@ -39,7 +43,7 @@ interface PendingConfirm {
 const CANCELLED_MSG = "任务已取消";
 
 /** 排序键（前端排序：中文按拼音序） */
-type SortKey = "default" | "recent" | "title" | "author" | "series";
+type SortKey = "default" | "recent" | "title" | "author" | "series" | "shortest" | "longest";
 
 const SORT_OPTIONS: Array<{ value: SortKey; label: string }> = [
   { value: "default", label: "排序：添加顺序" },
@@ -47,6 +51,8 @@ const SORT_OPTIONS: Array<{ value: SortKey; label: string }> = [
   { value: "title", label: "排序：书名" },
   { value: "author", label: "排序：作者" },
   { value: "series", label: "排序：系列" },
+  { value: "shortest", label: "字数从少到多" },
+  { value: "longest", label: "字数从多到少" },
 ];
 
 const zhCollator = new Intl.Collator("zh-Hans-CN");
@@ -342,12 +348,17 @@ export default function LibraryPage() {
     });
   }, [books, filters]);
 
+  const wordCounts = useWordCounts(books.map((b) => b.id), refresh);
+
   // 排序（客户端执行；中文经 Intl.Collator 按拼音序）
   const sortedBooks = useMemo(() => {
     const arr = [...filteredBooks];
     switch (sortKey) {
       case "recent":
         return arr.reverse(); // 后端已按来源书架的添加顺序返回
+      case "shortest":
+      case "longest":
+        return arr.sort((a, b) => compareWords(wordCounts, a.id, b.id, sortKey === "longest"));
       case "title":
         return arr.sort((a, b) => zhCollator.compare(a.title, b.title));
       case "author":
@@ -361,7 +372,7 @@ export default function LibraryPage() {
       default:
         return arr; // 书架添加顺序，同步后沿用来源书库的顺序
     }
-  }, [filteredBooks, sortKey]);
+  }, [filteredBooks, sortKey, wordCounts]);
 
   // 书虫等外部入口修改数据后的书架刷新（CustomEvent 广播）
   useEffect(() => {
@@ -593,22 +604,9 @@ export default function LibraryPage() {
         dir === "push"
           ? await webdavPush(currentLibId, taskId)
           : await webdavPull(currentLibId, taskId);
-      const base =
-        dir === "push"
-          ? `推送完成：本地 ${r.total} 本，上传 ${r.uploaded}，删除云端多余 ${r.deleted}，跳过 ${r.skipped}`
-          : `拉取完成：云端 ${r.total} 本，下载 ${r.downloaded}，删除本地多余 ${r.deleted}，跳过 ${r.skipped}`;
-      const dbPart =
-        r.books_imported + r.books_updated + r.books_deleted > 0
-          ? `；数据库：入库 ${r.books_imported}，覆盖 ${r.books_updated}，移除 ${r.books_deleted}`
-          : "";
-      const failPart = r.failed > 0 ? `，失败 ${r.failed}` : "";
-      // 错误明细只展示首条（完整明细见日志 adb logcat -s tauri / 控制台）
-      const errPart =
-        r.errors.length > 0
-          ? `；${r.errors[0]}${r.errors.length > 1 ? `（等 ${r.errors.length} 条错误，详见日志）` : ""}`
-          : "";
-      const cachePart = "，缓存命中 " + r.cache_hits + " 个文件（含封面）";
-      setNotice(base + cachePart + dbPart + failPart + errPart);
+      const message = formatWebDavReport(dir, r);
+      if (r.failed || r.cache_warnings.length) setWarnNotice(message);
+      else setNotice(message);
       // 数据/文件有变动时刷新书架
       if (r.books_imported + r.books_deleted > 0 || dir === "pull") setRefresh((k) => k + 1);
     } catch (e) {
@@ -1159,7 +1157,7 @@ export default function LibraryPage() {
         <h1>
           {libTitle} <span>·</span> 书 架
         </h1>
-        <div className="sub">{sortedBooks.length} 册</div>
+        <WordSummary books={filteredBooks} counts={wordCounts} />
         <div className="rule" />
       </header>
 
@@ -1453,6 +1451,7 @@ export default function LibraryPage() {
             <BookCardItem
               key={b.id}
               book={b}
+              words={wordCounts.get(b.id)}
               index={i}
               selectMode={selectMode}
               selected={selected.has(b.id)}

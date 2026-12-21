@@ -91,6 +91,7 @@ fn init_logging() {
     std::fs::OpenOptions::new().create(true).append(true).open(p).ok()
   });
   let _ = tracing_subscriber::fmt()
+    .with_ansi(false)
     .with_env_filter(
       tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -102,6 +103,7 @@ fn init_logging() {
 /// 应用入口（桌面二进制与 Android/iOS 移动端共用）
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+  #[cfg(desktop)]
   init_logging();
 
   tauri::Builder::default()
@@ -115,6 +117,10 @@ pub fn run() {
       if let Some(dir) = app.path().app_data_dir().ok() {
         mystery_novel_agent::config::set_data_dir_override(dir);
       }
+
+      // 移动端必须等私有数据目录就绪后再打开 app.log。
+      #[cfg(mobile)]
+      init_logging();
 
       let cfg = mystery_novel_agent::config::AppConfig::load();
       let db_path = cfg.database_file();
@@ -153,6 +159,8 @@ pub fn run() {
     })
     .invoke_handler(tauri::generate_handler![
       commands::get_books,
+      commands::get_word_counts,
+      commands::get_webdav_log,
       commands::get_book_detail,
       commands::get_comments,
       commands::get_config,

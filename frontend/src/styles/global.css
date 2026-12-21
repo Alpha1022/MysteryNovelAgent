@@ -87,6 +87,121 @@ a {
   opacity: 0.6;
 }
 
+/* ============ 书架字数统计 ============ */
+
+.shelf-stats {
+  font: 13px/1.55 var(--sans);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  margin-top: 6px;
+}
+
+.shelf-stats-toggle {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  padding: 6px 8px;
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  border-radius: 6px;
+}
+
+.shelf-stats-toggle:hover,
+.shelf-stats-toggle:focus-visible {
+  background: var(--panel);
+  color: var(--ink);
+}
+
+.shelf-stats-toggle strong,
+.shelf-stats-toggle svg {
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.shelf-stats-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.word-progress {
+  font-size: 12px;
+}
+
+.shelf-stats-panel {
+  max-width: 500px;
+  margin: 8px auto 0;
+  padding: 16px clamp(10px, 3vw, 24px);
+  text-align: left;
+  background: var(--panel);
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+}
+
+.word-total {
+  display: flex;
+  gap: 4px 10px;
+  align-items: baseline;
+  flex-wrap: wrap;
+}
+
+.word-total strong {
+  color: var(--ink);
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.word-total span:last-child {
+  margin-left: auto;
+  font-size: 12px;
+}
+
+.word-bar {
+  height: 6px;
+  display: flex;
+  gap: 2px;
+  overflow: hidden;
+  border-radius: 3px;
+  margin-top: 12px;
+}
+
+.word-breakdown {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  margin: 14px 0;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.word-breakdown i {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 5px;
+  border-radius: 50%;
+}
+
+.word-breakdown strong {
+  display: block;
+  margin-top: 3px;
+  color: var(--ink);
+  font-size: clamp(12px, 3vw, 14px);
+  font-weight: 500;
+}
+
+.shelf-stats-panel p {
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.shelf-stats-panel p:first-of-type {
+  border-top: 1px solid var(--border-soft);
+  padding-top: 10px;
+}
+
 /* ============ 工具栏 ============ */
 
 .toolbar {
@@ -573,6 +688,31 @@ a {
   color: var(--accent);
 }
 
+.meta .a, .detail-author {
+  display: flex;
+  align-items: baseline;
+  gap: 2px 10px;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+
+.card-words, .detail-words {
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.card-words {
+  font-size: 11px;
+}
+
+.detail-words {
+  padding-left: 12px;
+  margin-left: 2px;
+  border-left: 1px solid var(--border-soft);
+  font-size: 14px;
+}
+
 .meta .a {
   margin-top: 4px;
   font-size: 12px;
@@ -905,6 +1045,7 @@ a {
 }
 
 .notice {
+  overflow-wrap: anywhere;
   margin-bottom: 22px;
   padding: 10px 16px;
   border: 1px solid rgba(76, 175, 135, 0.4);
@@ -2945,6 +3086,19 @@ a {
 
 /* ============ 状态徽章切换 ============ */
 
+.card > .status-wrap {
+  position: absolute;
+  right: 6px;
+  top: 8px;
+  z-index: 2;
+}
+
+.card > .status-wrap .badge {
+  position: static;
+  display: block;
+  white-space: nowrap;
+}
+
 .status-wrap {
   position: relative;
   display: inline-block;
@@ -3462,6 +3616,30 @@ a {
 
 /* ============ WebDav 同步设置（独立页签） ============ */
 
+.dav-log {
+  margin-top: 8px;
+  min-width: 0;
+}
+
+.dav-log button + button {
+  margin-left: 8px;
+}
+
+.dav-log pre {
+  max-height: 36vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin-top: 6px;
+  background: var(--bg);
+  color: var(--ink);
+  border-radius: 8px;
+  padding: 10px;
+  font: 12px/1.7 ui-monospace, monospace;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
 .webdav-panel {
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -3721,6 +3899,70 @@ a {
   margin: 0;
 }
 
+/* 设置页共用的辅助文字和控件 */
+.lib-name-hint, .webdav-path code {
+  display: block;
+  font-size: 12px;
+  letter-spacing: 0;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+
+.library-path, .webdav-path code {
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  font-family: var(--sans);
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.library-path {
+  margin-top: 5px;
+  font-size: 13px;
+  line-height: 1.6;
+  letter-spacing: 0;
+}
+
+.theme-custom {
+  margin-top: 10px;
+}
+
+.dav-connection {
+  margin-top: 12px;
+  font-size: 13px;
+}
+
+.theme-custom summary,
+.dav-connection summary {
+  color: var(--accent);
+  letter-spacing: .5px;
+  cursor: pointer;
+}
+
+.proxy-settings .form-hint {
+  margin: 12px 0 18px;
+}
+
+.switch:focus-within .switch-slider {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.dav-overwrite-hint {
+  margin: 14px 0 10px;
+  font: 12px/1.6 var(--sans);
+  color: var(--reading);
+}
+
+.settings-body .chip, .settings-body .usage-table td {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.settings-body .provider-name, .settings-body .webdav-row > * {
+  min-width: 0;
+}
+
 /* ============ 响应式 ============ */
 
 @media (max-width: 720px) {
@@ -3735,11 +3977,6 @@ a {
 
   .detail-cover {
     max-width: 230px;
-  }
-
-  .header h1 {
-    font-size: 22px;
-    letter-spacing: 8px;
   }
 
   /* 工具栏：间距收紧、按钮字距缩小、搜索占满整行 */
@@ -3774,13 +4011,296 @@ a {
     padding: 20px 16px 16px;
   }
 
+  .header h1 {
+    padding-inline: 42px;
+    letter-spacing: clamp(1px, .9vw, 6px);
+    font-size: clamp(16px, 5.2vw, 22px);
+    overflow-wrap: anywhere;
+  }
+
+  .settings-link {
+    top: calc(21px + env(safe-area-inset-top, 0px));
+    padding: 6px 0 6px 6px;
+    letter-spacing: 1px;
+  }
+
+  .settings-overlay {
+    padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
+      env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+    background: var(--panel);
+  }
+
   .settings-modal {
     width: 100%;
+    height: 100%;
+    max-height: 100%;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    flex-direction: column;
   }
 
   .settings-tabs {
-    width: 96px;
+    display: grid;
+    grid-template-columns: 1fr 1fr 1.35fr 1fr 42px;
+    gap: 0;
+    width: 100%;
+    background: var(--bg);
+    padding: 6px 6px 0;
+    border: 0;
+    border-bottom: 1px solid var(--border-soft);
   }
+
+  .settings-tabs .bulk-flex { display: none; }
+
+  .settings-tabs .chat-close {
+    align-self: center;
+    width: 40px;
+    height: 40px;
+    font-size: 24px;
+  }
+
+  .settings-tab {
+    min-height: 46px;
+    letter-spacing: 0;
+    text-align: center;
+    font-weight: 500;
+    font-size: 14px;
+    padding: 0 3px;
+    border: 0;
+    border-bottom: 2px solid transparent;
+  }
+
+  .settings-tab.active {
+    background: none;
+    border-bottom-color: var(--accent);
+  }
+
+  .settings-body {
+    padding: 16px clamp(12px, 4vw, 24px) 32px;
+    min-height: 0;
+    max-height: none;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    overflow-wrap: anywhere;
+  }
+
+  .settings-body .subtabs {
+    padding-bottom: 0;
+    margin-bottom: 14px;
+    border: 0;
+    gap: 8px 6px;
+  }
+
+  .settings-body .subtab {
+    min-height: 34px;
+    max-width: 100%;
+    padding: 6px 11px;
+    border-radius: 18px;
+    font-size: 13px;
+  }
+
+  .settings-modal .lib-tools-row {
+    flex-wrap: wrap;
+    margin-top: 0;
+  }
+
+  .settings-modal .lib-card,
+  .settings-modal .provider-card,
+  .settings-modal .webdav-panel {
+    padding: 14px;
+    border-radius: 12px;
+    margin-top: 12px;
+    min-width: 0;
+  }
+
+  .settings-modal .modal-label {
+    margin-top: 14px;
+    color: var(--ink);
+    font-size: 13px;
+    letter-spacing: 0;
+  }
+
+  .settings-modal .modal-label input:not([type="color"]):not(.color-hex),
+  .settings-modal .provider-name,
+  .settings-modal .search-row input,
+  .settings-modal .pricing-table input {
+    min-width: 0;
+    max-width: 100%;
+    min-height: 42px;
+    border-radius: 7px;
+    border-color: var(--border-soft);
+    background: var(--bg);
+    font-size: 15px;
+    padding: 9px 10px;
+  }
+
+  .settings-modal .modal-label input:not([type="color"]):not(.color-hex):focus {
+    border-color: var(--accent);
+  }
+
+  .settings-modal .modal-label input.invalid:not([type="color"]):not(.color-hex) {
+    border-color: #d98a80;
+  }
+
+  .settings-modal .form-hint,
+  .settings-modal .lib-name-hint,
+  .settings-modal .webdav-sub {
+    line-height: 1.65;
+    font-size: 12px;
+    letter-spacing: 0;
+    color: var(--muted);
+  }
+
+  .settings-modal .btn {
+    min-height: 40px;
+    padding: 7px 12px;
+    border-radius: 8px;
+    font-size: 13px;
+    letter-spacing: .4px;
+    white-space: normal;
+  }
+
+  .settings-modal .small-link {
+    min-height: 36px;
+    padding: 6px 10px;
+    font-size: 13px;
+    border-radius: 8px;
+    letter-spacing: 0;
+  }
+
+  .settings-modal .label-row { align-items: center; }
+  .settings-modal .library-path { font-size: 14px; }
+
+  .settings-modal .provider-head .btn,
+  .settings-modal .search-row .btn { flex-shrink: 0; }
+
+  .settings-modal .modal-actions {
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 16px;
+  }
+
+  .settings-modal .preset-chip {
+    font-size: 12px;
+    min-height: 34px;
+    padding: 6px 10px;
+  }
+
+  .theme-custom summary,
+  .dav-connection summary {
+    font-size: 14px;
+    padding-block: 8px;
+  }
+  .dav-connection[open] .modal-label:first-of-type { margin-top: 6px; }
+  .dav-connection[open] .webdav-row .modal-label { margin-top: 14px; }
+
+  .settings-modal .color-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 12px;
+  }
+
+  .settings-modal .color-row {
+    display: grid;
+    grid-template-columns: 30px minmax(0, 1fr);
+    gap: 0 5px;
+  }
+
+  .settings-modal .color-block {
+    grid-row: span 2;
+    width: 30px;
+    height: 40px;
+    border-radius: 5px;
+  }
+
+  .settings-modal .color-hex {
+    margin: 1px 0;
+    font: 12px var(--sans);
+    padding: 4px 2px;
+    min-width: 0;
+  }
+
+  .settings-modal .color-label {
+    width: auto;
+    font-size: 12px;
+  }
+
+  .settings-modal .chip { border-radius: 10px; }
+  .settings-modal .chip-x { font-size: 16px; padding: 2px 4px; }
+  .settings-modal .search-row { display: flex; gap: 8px; }
+  .settings-modal .search-row input { flex: 1; }
+
+  .settings-modal .usage-table,
+  .settings-modal .usage-table tbody { display: block; }
+
+  .settings-modal .usage-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .settings-modal .usage-table tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 14px;
+    margin-top: 10px;
+    padding: 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border-soft);
+    background: var(--panel-2);
+  }
+
+  .settings-modal .usage-table td {
+    border: 0;
+    padding: 0;
+    min-width: 0;
+    color: var(--ink);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .settings-modal .usage-table td:first-child {
+    grid-column: 1 / -1;
+    font-weight: 600;
+    color: var(--accent);
+  }
+
+  .settings-modal .usage-table td[data-label]::before {
+    content: attr(data-label);
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 400;
+    display: block;
+    margin-bottom: 3px;
+  }
+
+  .settings-modal .pricing-table input { width: 100%; }
+  .settings-modal .usage-total-row td:not(:first-child):not([data-label]) { display: none; }
+
+  .settings-modal .webdav-head {
+    align-items: flex-start;
+    gap: 12px;
+  }
+
+  .settings-modal .webdav-title, .settings-modal .proxy-settings h3 { font-size: 16px; }
+  .settings-modal .webdav-row { gap: 0; grid-template-columns: minmax(0, 1fr); }
+  .settings-modal .webdav-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 9px;
+  }
+
+  .settings-modal .webdav-path { margin-top: 10px; }
+  .settings-modal .webdav-status { font-size: 13px; overflow-wrap: anywhere; word-break: normal; }
+  .settings-modal .webdav-panel .batch-bar { gap: 10px; padding: 10px; margin: 12px 0; }
+  .settings-modal .batch-bar button { flex-shrink: 0; }
+  .settings-modal .webdav-actions + .form-hint,
+  .settings-modal .dav-log { margin-top: 14px; }
+  .settings-modal .dav-log pre { font: 13px/1.7 var(--sans); }
+  .settings-modal .proxy-settings > .btn { width: 100%; }
 
   /* 书虫助手：窄屏占满宽度，避免固定 470px 溢出屏幕 */
   .chat-panel {
@@ -3789,10 +4309,6 @@ a {
     width: auto;
     bottom: 76px;
     height: min(70vh, 560px);
-  }
-
-  .webdav-row {
-    grid-template-columns: 1fr;
   }
 
   /* 阅读器（Android/窄窗口） */

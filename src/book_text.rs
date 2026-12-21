@@ -1,5 +1,8 @@
 //! 书虫的只读 EPUB 正文工具；定位按 spine 节号与纯文本段号（均从 1 开始）。
 
+mod word_count;
+pub use word_count::WordCounter;
+
 use std::path::Path;
 use anyhow::Context;
 use scraper::{Html, Node};
@@ -19,7 +22,7 @@ pub struct BookText {
 fn paragraphs(html: &str) -> Vec<String> {
   let doc = Html::parse_document(html);
   let mut text = String::new();
-  collect_text(doc.root_element(), &mut text);
+  collect_text(doc.root_element(), &mut text, false);
   text.lines().flat_map(|line| {
     let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
     let chars: Vec<char> = line.chars().collect();
@@ -27,18 +30,31 @@ fn paragraphs(html: &str) -> Vec<String> {
   }).filter(|s| !s.is_empty()).collect()
 }
 
-fn collect_text(element: scraper::ElementRef<'_>, out: &mut String) {
+fn skip_tag(name: &str, counting: bool) -> bool {
+  matches!(name, "head" | "script" | "style" | "iframe" | "noscript")
+    || (counting && matches!(name, "nav" | "rt" | "rp" | "svg" | "template"))
+}
+
+fn block_tag(name: &str) -> bool {
+  matches!(name, "p" | "div" | "section" | "article" | "li" | "blockquote"
+    | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "br" | "tr")
+}
+
+fn collect_text(element: scraper::ElementRef<'_>, out: &mut String, counting: bool) {
   let name = element.value().name();
-  if matches!(name, "head" | "script" | "style" | "iframe" | "noscript") {
+  // 统计时排除隐藏元素，保留书虫原有段号。
+  if skip_tag(name, counting) || (counting &&
+    (element.attr("hidden").is_some() || element.attr("aria-hidden") == Some("true")))
+  {
     return;
   }
-  let block = matches!(name, "p" | "div" | "section" | "article" | "li" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "br" | "tr");
+  let block = block_tag(name);
   if block { out.push('\n'); }
   for child in element.children() {
     match child.value() {
       Node::Text(t) => out.push_str(t),
       Node::Element(_) => {
-        if let Some(e) = scraper::ElementRef::wrap(child) { collect_text(e, out); }
+        if let Some(e) = scraper::ElementRef::wrap(child) { collect_text(e, out, counting); }
       }
       _ => {}
     }

@@ -4,6 +4,7 @@
 //! - `*.epub`：书籍文件
 //! - `covers/`：封面缓存（文件名为内容哈希，跨设备天然一致）
 //! - `mystery_novel.db`：数据库快照（推送时以 VACUUM INTO 生成一致性快照上传）
+//! - `mystery_novel.hashes.v1.json`：可重建的远端版本与 SHA-256 对照表
 //!
 //! 同步语义（无自动同步，全部由用户在 GUI 手动触发）：
 //! - **同步到云端**（[`push_library`]）：本地书库完整覆盖云端 —— 按 SHA-256 校验并上传变更的 EPUB/封面，
@@ -24,6 +25,10 @@ use std::io::Write;
 use tracing::{info, warn};
 
 use crate::config::WebDavConfig;
+
+mod manifest;
+mod retry;
+use manifest::{HashManifest, MANIFEST_NAME};
 
 /// 远端数据库快照文件名（与本地 `AppConfig::database_file` 文件名一致）
 const DB_FILE_NAME: &str = "mystery_novel.db";
@@ -84,6 +89,14 @@ pub struct SyncReport {
   pub skipped: usize,
   /// 用远端版本命中已验证摘要、本地 SHA-256 也一致的文件数（含封面）
   pub cache_hits: usize,
+  /// 缓存命中中来自云端清单的文件数（其余来自本机）
+  pub manifest_hits: usize,
+  /// 缓存读写不影响书库文件同步，单独报告降级原因
+  pub cache_warnings: Vec<String>,
+  /// 遇到 429/503 后真实重试的次数
+  pub retries: usize,
+  /// 服务端持续繁忙，已保留进度并停止发出后续请求
+  pub paused: bool,
   /// 失败数
   pub failed: usize,
   /// 数据库覆盖：远端有而本地无 → 并入
@@ -181,23 +194,23 @@ type RemoteFiles = HashMap<String, RemoteFile>;
 
 /// 只缓存已读到的远端字节或成功 PUT 的字节与同一响应的强 ETag 的对应关系。
 /// 每次都重算本地 SHA-256。远端版本未知时重新 GET，绝不按长度猜测。
+#[derive(Default)]
 struct HashCache {
   path: Option<PathBuf>,
   entries: HashMap<String, (String, FileHash)>,
+  pending: usize,
+  last_save: Option<std::time::Instant>,
 }
 
 impl HashCache {
   fn load(client: &DavClient) -> Self {
     let scope = Sha256::digest(format!("{}\0{}", client.base, client.username));
-    let path = crate::config::data_dir_override()
-      .map(|p| p.join("cache"))
-      .or_else(dirs::cache_dir)
-      .map(|p| p.join("mystery-novel-agent").join(format!("webdav-{scope:x}.json")));
+    let path = crate::config::cache_dir().map(|p| p.join(format!("webdav-{scope:x}.json")));
     let entries = path.as_ref()
       .and_then(|p| std::fs::read(p).ok())
       .and_then(|b| serde_json::from_slice(&b).ok())
       .unwrap_or_default();
-    Self { path, entries }
+    Self { path, entries, ..Self::default() }
   }
 
   fn lookup(&self, key: &str, remote: &RemoteFile) -> Option<FileHash> {
@@ -206,22 +219,46 @@ impl HashCache {
   }
 
   fn record(&mut self, key: &str, etag: Option<String>, hash: FileHash) {
-    if let Some(etag) = etag {
-      self.entries.insert(key.into(), (etag, hash));
-    } else {
-      self.entries.remove(key);
+    let changed = match etag {
+      Some(tag) => {
+        if self.entries.get(key).is_some_and(|(old, h)| *old == tag && *h == hash) {
+          return;
+        }
+        self.entries.insert(key.into(), (tag, hash));
+        true
+      }
+      None => self.entries.remove(key).is_some(),
+    };
+    if changed {
+      self.pending += 1;
     }
   }
 
-  fn save(&self) {
-    if let Some(path) = &self.path {
-      let result = serde_json::to_vec(&self.entries)
-        .map_err(anyhow::Error::from)
-        .and_then(|bytes| write_atomic(path, &bytes));
-      if let Err(e) = result {
-        warn!("WebDav 哈希缓存写入失败，下次将重新校验: {e}");
-      }
+  /// 首条立即保存，之后每 16 条或距上次写入满 2 秒时保存。只在有变更时写盘。
+  fn checkpoint(&mut self, force: bool, report: &mut SyncReport) {
+    if self.pending == 0 || (!force && self.pending < 16
+      && self.last_save.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2)))
+    {
+      return;
     }
+    self.last_save = Some(std::time::Instant::now());
+    const MESSAGE: &str = "本机哈希缓存保存失败，下次可能需要重新校验";
+    if let Err(e) = self.save() {
+      // 出错时保留脏标记，结束/取消时会再试一次。避免后续每本书都重试。
+      self.pending = 1;
+      if !report.cache_warnings.iter().any(|s| s == MESSAGE) {
+        warn!("WebDav {MESSAGE}: {e}");
+        report.cache_warnings.push(MESSAGE.into());
+      }
+    } else {
+      self.pending = 0;
+      report.cache_warnings.retain(|s| s != MESSAGE);
+    }
+  }
+
+  fn save(&self) -> anyhow::Result<()> {
+    let path = self.path.as_ref().context("找不到缓存目录")?;
+    write_atomic(path, &serde_json::to_vec(&self.entries)?)
   }
 }
 
@@ -242,10 +279,12 @@ struct DavClient {
   http: reqwest::Client,
   username: String,
   password: String,
+  gate: retry::RetryGate,
+  cancel: SyncCancel,
 }
 
 impl DavClient {
-  fn new(cfg: &WebDavConfig, name: &str) -> anyhow::Result<Self> {
+  fn new(cfg: &WebDavConfig, name: &str, cancel: &SyncCancel) -> anyhow::Result<Self> {
     let url = cfg.url.trim().trim_end_matches('/');
     if url.is_empty() {
       return Err(anyhow!("WebDav 服务器地址为空"));
@@ -271,7 +310,13 @@ impl DavClient {
       http,
       username: cfg.username.trim().to_string(),
       password: cfg.password.clone(),
+      gate: retry::RetryGate::default(),
+      cancel: cancel.clone(),
     })
+  }
+
+  async fn send(&self, req: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Response> {
+    self.gate.send(req, &self.cancel).await
   }
 
   /// 带基础认证的请求构造（reqwest 0.12 的 basic_auth 在 RequestBuilder 上）
@@ -292,7 +337,7 @@ impl DavClient {
     let mut current = format!("{scheme_rest}://{host}");
     for seg in dirpath.split('/').filter(|s| !s.is_empty()) {
       current = format!("{current}/{seg}");
-      let resp = self.req(dav_method("MKCOL")?, &current).send().await?;
+      let resp = self.send(self.req(dav_method("MKCOL")?, &current)).await?;
       let status = resp.status();
       if !(status.is_success() || is_dir_exists_status(status)) {
         return Err(anyhow!("创建远程目录失败: HTTP {status}（请检查地址与账号权限）"));
@@ -304,7 +349,7 @@ impl DavClient {
   /// 确保相对子目录存在（如 covers）
   async fn ensure_subdir(&self, sub: &str) -> anyhow::Result<()> {
     let url = format!("{}/{}", self.base, encode_seg(sub));
-    let resp = self.req(dav_method("MKCOL")?, &url).send().await?;
+    let resp = self.send(self.req(dav_method("MKCOL")?, &url)).await?;
     let status = resp.status();
     if !(status.is_success() || is_dir_exists_status(status)) {
       return Err(anyhow!("创建远程子目录 {sub} 失败: HTTP {status}"));
@@ -314,16 +359,15 @@ impl DavClient {
 
   /// 区分目录不存在和已有空目录，已存在时省去逐级 MKCOL。
   async fn list_dir(&self, url: &str) -> anyhow::Result<Option<HashMap<String, RemoteFile>>> {
-    let resp = self
+    let req = self
       .req(dav_method("PROPFIND")?, url)
       .header("Depth", "1")
       .header("Content-Type", "application/xml; charset=utf-8")
       .body(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:"><d:prop><d:getcontentlength/><d:getetag/><d:resourcetype/></d:prop></d:propfind>"#,
-      )
-      .send()
-      .await?;
+      );
+    let resp = self.send(req).await?;
     let status = resp.status();
     if status == StatusCode::NOT_FOUND {
       return Ok(None);
@@ -360,7 +404,7 @@ impl DavClient {
 
   /// GET 下载远端文件
   async fn download(&self, url: &str) -> anyhow::Result<Vec<u8>> {
-    let resp = self.req(Method::GET, url).send().await?;
+    let resp = self.send(self.req(Method::GET, url)).await?;
     let status = resp.status();
     if !status.is_success() {
       return Err(anyhow!("HTTP {status}"));
@@ -370,7 +414,7 @@ impl DavClient {
 
   /// PUT 返回的强 ETag 只与本次实际上传的字节关联。
   async fn upload(&self, url: &str, bytes: Vec<u8>) -> anyhow::Result<Option<String>> {
-    let resp = self.req(Method::PUT, url).body(bytes).send().await?;
+    let resp = self.send(self.req(Method::PUT, url).body(bytes)).await?;
     if !resp.status().is_success() {
       anyhow::bail!("上传失败: HTTP {}", resp.status());
     }
@@ -379,7 +423,8 @@ impl DavClient {
 
   /// 推送校验时流式读取远端，避免同时缓存两份 EPUB。
   async fn remote_hash(&self, url: &str, cancel: &SyncCancel) -> anyhow::Result<(Option<String>, FileHash)> {
-    let mut resp = self.req(Method::GET, url).send().await?;
+    let req = self.req(Method::GET, url).header(reqwest::header::CACHE_CONTROL, "no-cache");
+    let mut resp = self.send(req).await?;
     if resp.status() != StatusCode::OK {
       anyhow::bail!("校验失败: HTTP {}", resp.status());
     }
@@ -399,25 +444,42 @@ impl DavClient {
     cancel: &SyncCancel,
   ) -> anyhow::Result<FileResult> {
     let url = format!("{}/{}", self.base, job.key);
-    if let Some(hash) = cached {
-      if local_hash(&job.path, job.remote.as_ref().and_then(|r| r.size)).await? == Some(hash) {
-        return Ok(FileResult::Cached);
-      }
+    if let Some(hash) = cached
+      && local_hash(&job.path, job.remote.as_ref().and_then(|r| r.size)).await? == Some(hash)
+    {
+      return Ok(FileResult::Cached(hash));
     }
     cancel.check()?;
     let bytes = tokio::fs::read(&job.path).await.context("本地读取失败")?;
     // 文件在读取期间也可能改变。缓存始终绑定实际 PUT 的字节。
     let local: FileHash = Sha256::digest(&bytes).into();
-    if cached.is_none() && job.remote.as_ref().is_some_and(|r| r.size.is_none_or(|s| s == bytes.len() as u64)) {
+    let size = bytes.len() as u64;
+    if cached.is_none() && job.remote.as_ref().is_some_and(|r| r.size.is_none_or(|s| s == size)) {
       cancel.check()?;
       let (etag, hash) = self.remote_hash(&url, cancel).await?;
       if hash == local {
-        return Ok(FileResult::Verified { changed: false, etag, hash });
+        return Ok(FileResult::Verified { changed: false, etag, hash, size });
       }
     }
     cancel.check()?;
-    let etag = self.upload(&url, bytes).await?;
-    Ok(FileResult::Verified { changed: true, etag, hash: local })
+    let mut etag = self.upload(&url, bytes).await?;
+    // 坚果云的 PUT 可能不返回可用版本号。只回读缺标识的新文件或支持版本的文件，
+    // 不把稍后 HEAD/目录中可能属于其他写入者的 ETag 直接绑定到本次上传的摘要。
+    if etag.is_none() && job.remote.as_ref().is_none_or(|r| r.etag.is_some()) {
+      cancel.check()?;
+      match self.remote_hash(&url, cancel).await {
+        Ok((tag, hash)) if hash == local => etag = tag,
+        Ok(_) => anyhow::bail!("上传后远端内容已变化，请重新同步"),
+        Err(e) => {
+          cancel.check()?;
+          if self.gate.stopped().is_some() {
+            return Err(e);
+          }
+          warn!("WebDav 上传后回读版本失败，下次重新校验: {e}");
+        }
+      }
+    }
+    Ok(FileResult::Verified { changed: true, etag, hash: local, size })
   }
 
   /// 校验用的 GET 直接复用为下载，最多请求一次。
@@ -429,12 +491,12 @@ impl DavClient {
   ) -> anyhow::Result<FileResult> {
     let size = job.remote.as_ref().context("缺少远端文件信息")?.size;
     let local = local_hash(&job.path, size).await?;
-    if local.is_some() && local == cached {
-      return Ok(FileResult::Cached);
+    if let Some(hash) = local && cached == Some(hash) {
+      return Ok(FileResult::Cached(hash));
     }
     cancel.check()?;
     let url = format!("{}/{}", self.base, job.key);
-    let resp = self.req(Method::GET, &url).send().await?;
+    let resp = self.send(self.req(Method::GET, &url)).await?;
     if resp.status() != StatusCode::OK {
       anyhow::bail!("下载失败: HTTP {}", resp.status());
     }
@@ -449,12 +511,12 @@ impl DavClient {
       cancel.check()?;
       write_atomic(&job.path, &bytes).context("本地写入失败")?;
     }
-    Ok(FileResult::Verified { changed, etag, hash })
+    Ok(FileResult::Verified { changed, etag, hash, size: bytes.len() as u64 })
   }
 
   /// DELETE 删除远端文件（完整覆盖语义：清除云端多出的文件）
   async fn delete_url(&self, url: &str) -> anyhow::Result<()> {
-    let resp = self.req(Method::DELETE, url).send().await?;
+    let resp = self.send(self.req(Method::DELETE, url)).await?;
     let status = resp.status();
     if !status.is_success() {
       return Err(anyhow!("HTTP {status}"));
@@ -504,8 +566,8 @@ impl FileJob {
 }
 
 enum FileResult {
-  Cached,
-  Verified { changed: bool, etag: Option<String>, hash: FileHash },
+  Cached(FileHash),
+  Verified { changed: bool, etag: Option<String>, hash: FileHash, size: u64 },
 }
 
 #[derive(Clone, Copy)]
@@ -514,24 +576,112 @@ enum Direction {
   Pull,
 }
 
+/// 本机摘要优先。清单只为本机缺失的版本补充摘要，校验通过后再存入本机。
+struct SyncHashes {
+  local: HashCache,
+  cloud: HashManifest,
+  outgoing: Option<HashManifest>,
+  published: Option<FileHash>,
+}
+
+impl SyncHashes {
+  async fn prepare(
+    client: &DavClient,
+    direction: Direction,
+    jobs: &[FileJob],
+    manifest_file: Option<&RemoteFile>,
+    cancel: &SyncCancel,
+    report: &mut SyncReport,
+  ) -> anyhow::Result<Self> {
+    let local = HashCache::load(client);
+    let mut hashes = Self {
+      published: manifest_file.and_then(|r| local.lookup(MANIFEST_NAME, r)),
+      local,
+      cloud: HashManifest::default(),
+      outgoing: matches!(direction, Direction::Push).then(HashManifest::default),
+    };
+    let Some(file) = manifest_file else { return Ok(hashes) };
+    // 空设备拉取必须下载正文，已有完整本机缓存的拉取也可省去清单请求。
+    // 推送若碰到旧设备写的清单或上次 PUT 缺少 ETag，先比较摘要，避免反复上传同一份清单。
+    let check_published = matches!(direction, Direction::Push) && hashes.published.is_none();
+    let useful = check_published || jobs.iter().any(|job| {
+      job.remote.as_ref().is_some_and(|r| {
+        r.etag.is_some() && r.size.is_some() && hashes.local.lookup(&job.key, r).is_none()
+          && job.path.metadata().is_ok_and(|m| m.is_file() && Some(m.len()) == r.size)
+      })
+    });
+    if useful {
+      cancel.check()?;
+      match HashManifest::fetch(client, file, cancel).await {
+        Ok((cloud, etag, digest)) => {
+          hashes.cloud = cloud;
+          hashes.published = Some(digest);
+          hashes.local.record(MANIFEST_NAME, etag, digest);
+        }
+        Err(e) => {
+          cancel.check()?;
+          warn!("WebDav 云端哈希清单不可用，改为逐文件校验: {e}");
+          report.cache_warnings.push("云端哈希清单不可用，未命中本机缓存的文件需逐个校验".into());
+          hashes.published = None;
+        }
+      }
+    }
+    Ok(hashes)
+  }
+
+  /// 第二个返回值表示摘要来自云端清单，仅在实际跳过传输时计入命中。
+  fn lookup(&self, job: &FileJob) -> (Option<FileHash>, bool) {
+    let Some(remote) = &job.remote else { return (None, false) };
+    if let Some(hash) = self.local.lookup(&job.key, remote) {
+      return (Some(hash), false);
+    }
+    let hash = self.cloud.lookup(&job.key, remote);
+    (hash, hash.is_some())
+  }
+
+  fn record(&mut self, key: &str, size: Option<u64>, etag: Option<String>, hash: FileHash) {
+    if let Some(outgoing) = &mut self.outgoing {
+      outgoing.insert(key, size, etag.as_deref(), hash);
+    }
+    self.local.record(key, etag, hash);
+  }
+
+  /// 只在推送全部成功后发布本轮实际校验过的文件。删除的文件自然退出清单。
+  async fn publish(&mut self, client: &DavClient, existed: bool) -> anyhow::Result<()> {
+    let Some(outgoing) = self.outgoing.take() else { return Ok(()) };
+    if outgoing.is_empty() && !existed {
+      return Ok(());
+    }
+    let bytes = outgoing.encode()?;
+    let digest: FileHash = Sha256::digest(&bytes).into();
+    if self.published != Some(digest) {
+      let tag = client.upload(&format!("{}/{MANIFEST_NAME}", client.base), bytes).await?;
+      self.local.record(MANIFEST_NAME, tag, digest);
+    }
+    Ok(())
+  }
+}
+
 /// 限制并发文件数，避免大书库一次性加载全部文件或发出大量请求。
 /// 仅调度端更新缓存和 UI，取消时先等已发出的请求结束，再保存已验证的结果。
 async fn transfer_files(
   client: &Arc<DavClient>,
   direction: Direction,
   jobs: Vec<FileJob>,
+  manifest_file: Option<&RemoteFile>,
   cancel: &SyncCancel,
   report: &mut SyncReport,
   emit: &mut (impl FnMut(&str, String) + Send),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<SyncHashes> {
   const MAX_IN_FLIGHT: usize = 4;
-  let mut cache = HashCache::load(client);
+  let mut hashes = SyncHashes::prepare(client, direction, &jobs, manifest_file, cancel, report).await?;
   let mut tasks = tokio::task::JoinSet::new();
   let mut jobs = jobs.into_iter();
   loop {
-    while tasks.len() < MAX_IN_FLIGHT && !cancel.is_cancelled() {
+    let limit = if client.gate.limited() { 1 } else { MAX_IN_FLIGHT };
+    while tasks.len() < limit && !cancel.is_cancelled() && client.gate.stopped().is_none() {
       let Some(job) = jobs.next() else { break };
-      let cached = job.remote.as_ref().and_then(|r| cache.lookup(&job.key, r));
+      let (cached, from_cloud) = hashes.lookup(&job);
       let client = Arc::clone(client);
       let cancel = cancel.clone();
       tasks.spawn(async move {
@@ -539,22 +689,29 @@ async fn transfer_files(
           Direction::Push => client.push_file(&job, cached, &cancel).await,
           Direction::Pull => client.pull_file(&job, cached, &cancel).await,
         };
-        (job, result)
+        (job, from_cloud, result)
       });
     }
     let Some(completed) = tasks.join_next().await else { break };
-    let (job, result) = completed?;
+    let (job, from_cloud, result) = completed.inspect_err(|_| hashes.local.checkpoint(true, report))?;
     let label = if job.cover { "封面 " } else { "" };
     let changed = match result {
-      Ok(FileResult::Cached) => {
+      Ok(FileResult::Cached(hash)) => {
         report.cache_hits += 1;
+        report.manifest_hits += usize::from(from_cloud);
+        if let Some(remote) = &job.remote {
+          hashes.record(&job.key, remote.size, remote.etag.clone(), hash);
+        }
         false
       }
-      Ok(FileResult::Verified { changed, etag, hash }) => {
-        cache.record(&job.key, etag, hash);
+      Ok(FileResult::Verified { changed, etag, hash, size }) => {
+        hashes.record(&job.key, Some(size), etag, hash);
         changed
       }
       Err(e) => {
+        if cancel.is_cancelled() || client.gate.stopped().is_some() {
+          continue;
+        }
         report.failed += 1;
         let msg = format!("{label}{}: {e:#}", job.name);
         warn!("WebDav 同步失败: {msg}");
@@ -563,6 +720,7 @@ async fn transfer_files(
         continue;
       }
     };
+    hashes.local.checkpoint(false, report);
     let action = match (changed, direction) {
       (false, _) => {
         if !job.cover {
@@ -581,8 +739,22 @@ async fn transfer_files(
     };
     emit("file", format!("{action}{label}{}", job.name));
   }
-  cache.save();
-  cancel.check()
+  hashes.local.checkpoint(true, report);
+  cancel.check()?;
+  note_server_status(client, report);
+  Ok(hashes)
+}
+
+fn note_server_status(client: &DavClient, report: &mut SyncReport) {
+  report.retries = client.gate.retries();
+  if let Some(reason) = client.gate.stopped() {
+    report.paused = true;
+    report.failed = report.failed.max(1);
+    if !report.errors.iter().any(|e| e.contains(reason)) {
+      report.errors.insert(0, reason.into());
+    }
+    warn!("WebDav {reason}");
+  }
 }
 
 /// 目录已存在的常见响应（服务器实现不一）
@@ -685,7 +857,7 @@ fn parse_propfind(xml: &str, format: EtagFormat) -> anyhow::Result<RemoteFiles> 
 
 /// 测试连接：创建远程目录（含书库名子目录）并列取内容
 pub async fn test_connection(cfg: &WebDavConfig, name: &str) -> anyhow::Result<()> {
-  let client = DavClient::new(cfg, name)?;
+  let client = DavClient::new(cfg, name, &SyncCancel::new())?;
   let (files, _) = client.list_library(true).await?;
   info!("WebDav 连接成功，远端 {name}/ 现有 {} 个条目", files.len());
   Ok(())
@@ -866,7 +1038,7 @@ pub async fn push_library(
   progress: impl Fn(SyncProgress) + Send + Sync,
 ) -> anyhow::Result<SyncReport> {
   cancel.check()?;
-  let client = Arc::new(DavClient::new(cfg, ctx.name)?);
+  let client = Arc::new(DavClient::new(cfg, ctx.name, cancel)?);
   let (remote_root, remote_covers) = client.list_library(true).await?;
   let covers_url = format!("{}/{}", client.base, COVERS_DIR);
   let mut report = SyncReport::default();
@@ -901,9 +1073,14 @@ pub async fn push_library(
       jobs.push(FileJob::new(name, path.clone(), remote.get(name), cover));
     }
   }
-  transfer_files(&client, Direction::Push, jobs, cancel, &mut report, &mut emit).await?;
+  let mut hashes = transfer_files(
+    &client, Direction::Push, jobs, remote_root.get(MANIFEST_NAME), cancel, &mut report, &mut emit,
+  ).await?;
   if report.failed > 0 {
     // 已传输成功的文件保留，校验失败时不再删除其他文件或覆盖数据库。
+    if report.paused {
+      return Ok(report);
+    }
     let msg = "有文件未完成同步，已跳过清理和数据库覆盖，请重试";
     warn!("{msg}");
     report.errors.push(msg.into());
@@ -917,6 +1094,9 @@ pub async fn push_library(
     }
     cancel.check()?;
     let url = format!("{}/{}", client.base, encode_seg(name));
+    if client.gate.stopped().is_some() {
+      break;
+    }
     match client.delete_url(&url).await {
       Ok(()) => {
         report.deleted += 1;
@@ -940,6 +1120,9 @@ pub async fn push_library(
     }
     cancel.check()?;
     let url = format!("{covers_url}/{}", encode_seg(name));
+    if client.gate.stopped().is_some() {
+      break;
+    }
     match client.delete_url(&url).await {
       Ok(()) => {
         report.deleted += 1;
@@ -954,6 +1137,11 @@ pub async fn push_library(
     }
   }
 
+  note_server_status(&client, &mut report);
+  if report.failed > 0 {
+    return Ok(report);
+  }
+
   // ---------- ③ 数据库快照：整份覆盖上传 ----------
   cancel.check()?;
   emit("db", "上传数据库快照…".into());
@@ -966,9 +1154,23 @@ pub async fn push_library(
     }
   }
 
+  if report.failed == 0 {
+    cancel.check()?;
+    if let Err(e) = hashes.publish(&client, remote_root.contains_key(MANIFEST_NAME)).await {
+      warn!("WebDav 云端哈希清单更新失败: {e}");
+      report.cache_warnings.push("云端哈希清单更新失败，新设备可能需要逐文件校验".into());
+    }
+    hashes.local.checkpoint(true, &mut report);
+  }
+
+  if report.failed > 0 {
+    note_server_status(&client, &mut report);
+  }
+  report.retries = client.gate.retries();
   info!(
-    "WebDav 推送完成 [{}]: 共 {} 本，上传 {} 删除 {} 跳过 {} 失败 {}",
-    ctx.name, report.total, report.uploaded, report.deleted, report.skipped, report.failed
+    "WebDav 推送完成 [{}]: 共 {} 本，上传 {} 删除 {} 跳过 {} 失败 {}，缓存命中 {}（云端 {}）",
+    ctx.name, report.total, report.uploaded, report.deleted, report.skipped, report.failed,
+    report.cache_hits, report.manifest_hits
   );
   Ok(report)
 }
@@ -1020,9 +1222,9 @@ pub async fn pull_library(
   progress: impl Fn(SyncProgress) + Send + Sync,
 ) -> anyhow::Result<SyncReport> {
   cancel.check()?;
-  let client = Arc::new(DavClient::new(cfg, ctx.name)?);
+  let client = Arc::new(DavClient::new(cfg, ctx.name, cancel)?);
   let (remote_root, remote_covers) = client.list_library(false).await?;
-  if remote_root.is_empty() {
+  if !remote_root.keys().any(|n| n == DB_FILE_NAME || n.to_lowercase().ends_with(".epub")) {
     return Err(anyhow!(
       "云端书库目录为空（请先在其他设备执行「同步到云端」，或检查书库名/远程目录是否一致）"
     ));
@@ -1033,8 +1235,7 @@ pub async fn pull_library(
     .cloned()
     .collect();
 
-  let mut report = SyncReport::default();
-  report.total = remote_files.len();
+  let mut report = SyncReport { total: remote_files.len(), ..SyncReport::default() };
   let covers_dir = &ctx.covers_dir;
   let _ = std::fs::create_dir_all(covers_dir);
   crate::config::ensure_nomedia(covers_dir);
@@ -1068,35 +1269,19 @@ pub async fn pull_library(
   for name in &remote_files {
     jobs.push(FileJob::new(name, ctx.library_dir.join(name), remote_root.get(name), false));
   }
-  transfer_files(&client, Direction::Pull, jobs, cancel, &mut report, &mut emit).await?;
+  transfer_files(
+    &client, Direction::Pull, jobs, remote_root.get(MANIFEST_NAME), cancel, &mut report, &mut emit,
+  ).await?;
   if report.failed > 0 {
     // 已传输成功的文件保留，校验失败时不再删除其他文件或覆盖数据库。
+    if report.paused {
+      return Ok(report);
+    }
     let msg = "有文件未完成同步，已跳过清理和数据库覆盖，请重试";
     warn!("{msg}");
     report.errors.push(msg.into());
     return Ok(report);
   }
-  for (name, path) in &local_files {
-    if remote_files.contains(name) {
-      continue;
-    }
-    cancel.check()?;
-    match std::fs::remove_file(path) {
-      Ok(()) => {
-        report.deleted += 1;
-        emit("epub", format!("删除本地多余 {name}"));
-      }
-      Err(e) => {
-        report.failed += 1;
-        warn!("WebDav 拉取删除失败: {name}: {e}");
-        report.errors.push(format!(
-          "{name}: 本地删除失败 {e}（文件可能正被阅读器占用）"
-        ));
-        emit("epub", format!("删除失败 {name}"));
-      }
-    }
-  }
-
   // ---------- ③ 数据库：云端快照整库覆盖（作用域限定目标书库） ----------
   cancel.check()?;
   emit("db", "应用云端数据库…".into());
@@ -1107,6 +1292,7 @@ pub async fn pull_library(
       .await
     {
       Ok(bytes) => {
+        cancel.check()?;
         report.downloaded += 1;
         let tmp = crate::config::temp_dir().join(format!(
           "mna-webdav-pull-{}-{}.db",
@@ -1122,7 +1308,7 @@ pub async fn pull_library(
                   conn,
                   &remote_conn,
                   ctx.library_id,
-                  &covers_dir,
+                  covers_dir,
                   &remote_files,
                 )
                 .map_err(|e| anyhow!("{e}"))
@@ -1155,7 +1341,34 @@ pub async fn pull_library(
       }
     }
   }
-  // 云端无快照或覆盖失败：降级为骨架登记（幂等，不覆盖已有书籍数据）
+  note_server_status(&client, &mut report);
+  cancel.check()?;
+  // 清单或快照访问受限时不执行本地删除，不用骨架数据覆盖已有书库。
+  if report.failed > 0 {
+    return Ok(report);
+  }
+  for (name, path) in &local_files {
+    if remote_files.contains(name) {
+      continue;
+    }
+    cancel.check()?;
+    match std::fs::remove_file(path) {
+      Ok(()) => {
+        report.deleted += 1;
+        emit("epub", format!("删除本地多余 {name}"));
+      }
+      Err(e) => {
+        report.failed += 1;
+        warn!("WebDav 拉取删除失败: {name}: {e}");
+        report.errors.push(format!(
+          "{name}: 本地删除失败 {e}（文件可能正被阅读器占用）"
+        ));
+        emit("epub", format!("删除失败 {name}"));
+      }
+    }
+  }
+
+  // 云端无快照：降级为骨架登记（幂等，不覆盖已有书籍数据）
   if !db_covered {
     let register = with_local_db(|conn| {
       // 无快照时没有来源添加顺序，新登记的书按文件名稳定排列。
@@ -1181,7 +1394,7 @@ pub async fn pull_library(
   // ---------- ④ 重算封面引用 + 清扫无主封面文件 ----------
   match with_local_db(|conn| {
     crate::db::seed_cover_refs(conn);
-    Ok(crate::db::cleanup_unreferenced_covers(conn, &covers_dir))
+    Ok(crate::db::cleanup_unreferenced_covers(conn, covers_dir))
   }) {
     Ok(n) if n > 0 => info!("已清扫无主封面文件 {n} 个"),
     Ok(_) => {}
@@ -1189,7 +1402,7 @@ pub async fn pull_library(
   }
 
   info!(
-    "WebDav 拉取完成 [{}]: 共 {} 本，下载 {} 删除 {} 跳过 {}，入库 {} 覆盖 {} 移除 {}，失败 {}",
+    "WebDav 拉取完成 [{}]: 共 {} 本，下载 {} 删除 {} 跳过 {}，入库 {} 覆盖 {} 移除 {}，失败 {}，缓存命中 {}（云端 {}）",
     ctx.name,
     report.total,
     report.downloaded,
@@ -1198,7 +1411,9 @@ pub async fn pull_library(
     report.books_imported,
     report.books_updated,
     report.books_deleted,
-    report.failed
+    report.failed,
+    report.cache_hits,
+    report.manifest_hits
   );
   Ok(report)
 }
@@ -1213,6 +1428,39 @@ fn unix_secs() -> u64 {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn checkpoints_first_record_batches_and_retries_failed_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hashes.json");
+    let mut cache = HashCache { path: Some(path.clone()), ..Default::default() };
+    let mut report = SyncReport::default();
+    let saved = || serde_json::from_slice::<HashMap<String, (String, FileHash)>>(
+      &std::fs::read(&path).unwrap()
+    ).unwrap();
+    cache.record("book", Some("tag".into()), [1; 32]);
+    cache.checkpoint(false, &mut report);
+    assert_eq!(saved().len(), 1);
+    cache.record("book", Some("tag".into()), [1; 32]);
+    assert_eq!(cache.pending, 0);
+    for i in 0..15 {
+      cache.record(&format!("cover{i}"), Some("tag".into()), [i; 32]);
+    }
+    cache.last_save = Some(std::time::Instant::now());
+    cache.checkpoint(false, &mut report);
+    assert_eq!(saved().len(), 1);
+    cache.record("other", Some("tag".into()), [2; 32]);
+    cache.checkpoint(false, &mut report);
+    assert_eq!(saved().len(), 17);
+    cache.path = None;
+    cache.record("book", None, [0; 32]);
+    cache.checkpoint(true, &mut report);
+    assert_eq!(report.cache_warnings.len(), 1);
+    cache.path = Some(path.clone());
+    cache.checkpoint(true, &mut report);
+    assert!(!saved().contains_key("book"));
+    assert!(report.cache_warnings.is_empty());
+  }
 
   #[test]
   fn test_parse_propfind() {
@@ -1286,10 +1534,10 @@ mod tests {
     let file = &files["a.epub"];
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("cache.json");
-    let mut cache = HashCache { path: Some(path.clone()), entries: HashMap::new() };
+    let mut cache = HashCache { path: Some(path.clone()), ..HashCache::default() };
     let hash = Sha256::digest(b"first").into();
     cache.record("a.epub", jianguoyun.parse(&quoted), hash);
-    cache.save();
+    cache.save().unwrap();
     cache.entries = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(cache.lookup("a.epub", file), Some(hash));
     assert_eq!(cache.lookup("covers/a.epub", file), None);
@@ -1315,7 +1563,7 @@ mod tests {
       password: "p".into(),
       remote_dir: " reading ".into(),
     };
-    let client = DavClient::new(&cfg, "my_lib").unwrap();
+    let client = DavClient::new(&cfg, "my_lib", &SyncCancel::new()).unwrap();
     assert_eq!(client.base, "https://dav.example.com/dav/reading/my_lib");
   }
 

@@ -122,6 +122,11 @@ export interface WebDavReport {
   skipped: number;
   /** 本地内容与已验证的远端缓存一致的文件数，含封面 */
   cache_hits: number;
+  /** 缓存命中总数中来自云端清单的文件数 */
+  manifest_hits: number;
+  cache_warnings: string[];
+  retries: number;
+  paused: boolean;
   failed: number;
   /** 数据库覆盖：云端有而本地无 → 并入 */
   books_imported: number;
