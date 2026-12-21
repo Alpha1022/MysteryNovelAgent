@@ -283,8 +283,12 @@ jobs:
       - name: 前端构建（编译期依赖）
         run: npm ci && npm run build
         working-directory: frontend
-      - name: 编译 Rust（设备 + 模拟器双目标）
-        run: cargo build --release -p mystery-gui --target aarch64-apple-ios --target aarch64-apple-ios-sim
+      # Tauri 插件的构建脚本会先删后建同一份 .tauri/tauri-api。
+      # 分两步顺序构建，避免设备和模拟器并发写入，保留各自内部的 Cargo 并行编译。
+      - name: 编译 Rust（iOS 设备）
+        run: cargo build --release -p mystery-gui --target aarch64-apple-ios
+      - name: 编译 Rust（iOS 模拟器）
+        run: cargo build --release -p mystery-gui --target aarch64-apple-ios-sim
 
   # -------------------------------------------------------------- 发布
   publish:

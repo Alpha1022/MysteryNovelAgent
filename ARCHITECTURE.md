@@ -362,9 +362,9 @@ commit_import（应用编辑 → finalize_import 落盘 → persist_import 入�
 
 **封面上传与截取**（`EditMetaModal`）：「上传封面…」选图后进入截取模式（`CoverCrop`）—— 固定 **2:3 视口**（与全应用封面展示比例一致）cover 式取景，拖动平移、滚轮/滑杆缩放（锚点缩放，`offset/scale` 反演到源图像素坐标，canvas 按原图分辨率抠取不放大）；PNG 源输出 PNG（保留透明）、其余输出 JPEG 0.92；可「使用原图」跳过截取。字节经 `save_dropped_file` 落临时文件后走既有 `upload_cover` 链（内容去重 + EPUB 同步 + DB 更新），成功后 `onClose(true)` 通知调用方刷新（详情页 `setRefresh` / 书虫 `mna:library-refresh`）。
 
-**书架交互细节**：视图三态（网格/列表=封面左信息右/仅封面）+ 封面大小三档（大/中/小，窄屏默认小），localStorage 持久化；排序（添加顺序/最近/书名/作者/系列，中文经 `Intl.Collator` 拼音序）；侧栏筛选（阅读状态/作者/标签，多作者按顿号拆分 facet）；多选批量操作（设状态/删除/合并模式=有序选择后合并）；阅读状态徽章可点击切换，切到"已读"弹短评询问（可与 AI 多轮讨论后生成）；**返回顶部浮动按钮**（滚离顶部显示 ↑，点击平滑回顶后变 ↓ 可返回原位，用户再次下滑自动重置 —— 下滑判定用滚动增量方向而非绝对位置，避免回顶动画误触发）；监听 `mna:library-refresh` CustomEvent 刷新书架（书虫写操作完成后广播）。**搜索词记忆**（localStorage `library.search`）：query 与 debounced 同键懒初始化恢复 —— 首屏 `getBooks` 即带过滤条件（无"全量再过滤"的双请求闪烁），与滚动位置同寿命、同一视图状态。
+**书架交互细节**：视图三态（网格/列表=封面左信息右/仅封面）+ 封面大小三档（大/中/小，窄屏默认小），localStorage 持久化；排序（添加顺序/最近/书名/作者/系列/字数，中文经 `Intl.Collator` 拼音序）；侧栏筛选（阅读状态/作者/标签，多作者按顿号拆分 facet）；多选批量操作（设状态/删除/合并模式=有序选择后合并）；阅读状态徽章可点击切换，切到"已读"弹短评询问（可与 AI 多轮讨论后生成）；**返回顶部浮动按钮**（滚离顶部显示 ↑，点击平滑回顶后变 ↓ 可返回原位，用户再次下滑自动重置 —— 下滑判定用滚动增量方向而非绝对位置，避免回顶动画误触发）；监听 `mna:library-refresh` CustomEvent 刷新书架（书虫写操作完成后广播）。**搜索词记忆**（localStorage `library.search`）：query 与 debounced 同键懒初始化恢复 —— 首屏 `getBooks` 即带过滤条件（无"全量再过滤"的双请求闪烁），与滚动位置同寿命、同一视图状态。
 
-**设置页**：书库（多书库 CRUD/切换/主题色/默认标签/路径迁移）/ LLM（多 Provider + 默认服务商/模型 + 重试次数 + **token 预算与进度条 + 模型价格表编辑 + 用量/成本统计（逐模型与合计，"清零用量"重置预算周期）**）/ WebDav（按书库独立开关与凭据、远端位置预览 `{remote_dir}/{书库名}`、测试连接/保存/推送/拉取，同步前自动保存配置）。
+**设置页**　书库支持创建、切换、编辑、删除和路径迁移。LLM 页管理服务商、默认模型、重试次数、预算、模型定价与用量统计。WebDAV 按书库保存开关和连接信息，展示远端位置、测试结果、推拉进度和同步日志。网络页管理系统代理。桌面端使用侧栏，窄屏使用顶部导航，切换标签后内容区回到顶部。
 
 **书虫 Chatbot**：回复经轻量 Markdown 渲染（`utils/markdown.ts`，先转义再转换防注入）；assistant 消息携带工具调用轨迹（可折叠查看实参与结果摘要）；多会话管理（localStorage `mna-chat-sessions`），会话可导出/导入完整上下文 JSON。
 
@@ -516,6 +516,6 @@ model = "deepseek-chat"; input_per_m = 2.0; output_per_m = 8.0
 - `build-linux`（ubuntu-24.04）：webkit2gtk-4.1 依赖 + **deb/AppImage**（`APPIMAGE_EXTRACT_AND_RUN=1` 免 FUSE）；
 - `build-android`（ubuntu-latest）：runner 自带 Android SDK，补装 SDK 36/NDK 26 + JDK 17，`cargo tauri android build --apk --target aarch64 --target armv7` → 通用 APK；**签名**：gen/android 的 gradle 读环境变量 `KEYSTORE_FILE/KEYSTORE_PASSWORD/KEY_ALIAS/KEY_PASSWORD`，CI 从 Secrets `KEYSTORE_BASE64`（解码为文件）等四项注入 —— 构建前 keytool 预检口令与别名（快速失败，不等全量编译后签名才炸），缺 Secrets 时明确报错；
 - `build-macos`（macos-latest，arm64）：`--target universal-apple-darwin` DMG（tauri 双架构 lipo 合并）；
-- `build-ios`（macos-latest）：**Rust 编译检查**（`cargo build --target aarch64-apple-ios,aarch64-apple-ios-sim -p mystery-gui`，无产物）—— tauri 生成的 Xcode 工程的 Build Rust Code 阶段必须由 `tauri ios build/dev` 的服务进程编排（经临时目录 `{identifier}-server-addr` 文件通信），绕过 CLI 直接 `xcodebuild` 会在 read_options 处 panic；`ios build` 又面向真机且需签名（CLI 不支持模拟器目标）——故退化为编译验证（真机分发需 Apple 开发者证书经 Xcode 归档签名）；
-- `publish`：download-artifact 汇总（merge-multiple）→ `gh release create -R $GITHUB_REPOSITORY`：main push → 滚动 Release `continuous`（正式版非预发布；`--cleanup-tag` 删旧重建、`--target $GITHUB_SHA`；gh 不经本地 git 解析仓库故必须 -R —— publish 无 checkout）；`v*` 标签 → 正式 Release（需单独 `git push github v0.1.0`）；
+- `build-ios`（macos-latest）依次检查 iOS 真机（`aarch64-apple-ios`）和模拟器（`aarch64-apple-ios-sim`）。两次 Cargo 构建分步运行，避免 Tauri 插件并发重建同一份 `.tauri/tauri-api`。此任务仅编译 Rust，真机分发仍需 Apple 开发者证书和 Xcode 归档签名。
+- `publish` 等待五个平台成功，汇总安装包后运行 `gh release create`。只在推送 `v主版本.次版本.修订号` 格式的标签时触发。仅推送 `main` 会更新源码。
 - 共性：tauri-cli 走 taiki-e/install-action 预编译（失败回退源码）、swatinem/rust-cache 缓存 Rust、setup-node 缓存 npm、并发去重（cancel-in-progress）；**gen/android 入库**（Manifest 权限/Kotlin 插件/签名配置，`gradlew` 在 git index 标记 755 —— Windows 提交默认丢执行位）。私有仓库注意 macOS runner 按 10 倍计费分钟数。
