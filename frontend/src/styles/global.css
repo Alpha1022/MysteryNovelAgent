@@ -502,7 +502,7 @@ a {
 .grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-  gap: 28px 38px;
+  gap: 28px 18px;
 }
 
 /* 封面大小档位（网格 / 仅封面视图；列表视图固定行高） */
@@ -570,17 +570,15 @@ a {
   transform: none;
 }
 
-.view-list .badge {
-  top: 10px;
-  right: 10px;
+.view-list .card > :is(.status-wrap, .badge) {
+  order: 1;
+  flex: none;
 }
 
 .view-list .meta {
   margin-top: 0;
   flex: 1;
   min-width: 0;
-  /* 给右上角状态徽章留位 */
-  padding-right: 64px;
 }
 
 .view-list .meta .t {
@@ -643,10 +641,7 @@ a {
 }
 
 .badge {
-  position: absolute;
-  top: 8px;
-  right: 0px;
-  z-index: 2;
+  white-space: nowrap;
   font-size: 11px;
   letter-spacing: 1.5px;
   padding: 2px 8px;
@@ -1788,6 +1783,7 @@ a {
 /* 书库页签工具行（封面恢复等全局书库操作） */
 .lib-tools-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   margin-top: 14px;
@@ -3086,17 +3082,44 @@ a {
 
 /* ============ 状态徽章切换 ============ */
 
-.card > .status-wrap {
-  position: absolute;
-  right: 6px;
-  top: 8px;
-  z-index: 2;
+/* 阅读状态留在封面右侧的独立列。静态多选标签与可点击标签使用相同的位置。 */
+.grid:not(.view-list) .card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 24px;
+  column-gap: 5px;
+  align-content: start;
+  min-width: 0;
 }
 
-.card > .status-wrap .badge {
-  position: static;
+.grid:not(.view-list) .card > .cover {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+
+.grid:not(.view-list) .card > .meta {
+  grid-column: 1 / -1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.grid:not(.view-list) .card > :is(.status-wrap, .badge) {
+  grid-area: 1 / 2;
+  align-self: start;
+  margin-top: 4px;
+}
+
+.grid:not(.view-list) .card .badge {
   display: block;
-  white-space: nowrap;
+  writing-mode: vertical-rl;
+  width: 24px;
+  padding: 7px 0 5px;
+  line-height: 22px;
+  letter-spacing: 2px;
+  text-align: center;
+}
+
+.card:has(.status-menu) {
+  z-index: 4;
 }
 
 .status-wrap {
@@ -4003,7 +4026,12 @@ a {
   }
 
   .grid {
-    gap: 18px 14px;
+    gap: 18px 12px;
+  }
+
+  .view-list .card {
+    gap: 10px;
+    padding: 8px;
   }
 
   /* 弹窗：窄屏占满并收紧内边距 */
@@ -4101,7 +4129,6 @@ a {
   }
 
   .settings-modal .lib-tools-row {
-    flex-wrap: wrap;
     margin-top: 0;
   }
 

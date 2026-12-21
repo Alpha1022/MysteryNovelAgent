@@ -287,6 +287,16 @@ export function recoverCovers(): Promise<CoverRecoverReport> {
   return invoke("recover_covers");
 }
 
+/** 仅修复已保存的当前书库副本，按数据库中的系列与卷号写入 EPUB。 */
+export function repairEpubSeries(libraryId: string): Promise<{
+  scanned: number;
+  repaired: number;
+  failed: number;
+  first_error: string | null;
+}> {
+  return invoke("repair_epub_series", { libraryId });
+}
+
 /** LLM 可用性预检（加书弹窗合并简介提示用） */
 export function llmStatus(): Promise<LlmStatus> {
   return invoke("llm_status");

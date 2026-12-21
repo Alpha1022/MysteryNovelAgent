@@ -1138,7 +1138,7 @@ pub async fn commit_import(
   p.series_name = series_name
     .map(|s| s.trim().to_string())
     .filter(|s| !s.is_empty());
-  p.series_order = p.series_name.as_ref().map(|_| series_order.unwrap_or(1));
+  p.series_order = p.series_name.as_ref().and(series_order);
 
   // 落盘为阻塞本地 IO，放到阻塞线程池避免卡 UI
   let p = tauri::async_runtime::spawn_blocking(move || {
@@ -1253,7 +1253,7 @@ impl SyncTaskRegistry {
   fn start(&self, id: Option<String>) -> Result<SyncTask<'_>, String> {
     let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
     if active.is_some() {
-      return Err("已有 WebDAV 同步正在进行，请等当前任务结束再试".into());
+      return Err("正在同步书库或修复系列，请等当前任务结束再试".into());
     }
     let cancel = SyncCancel::new();
     *active = Some(ActiveSync { id, cancel: cancel.clone() });
@@ -1575,7 +1575,7 @@ pub async fn update_book_meta(
   let series_name = series_name
     .map(|s| s.trim().to_string())
     .filter(|s| !s.is_empty());
-  let series_order = series_name.as_ref().map(|_| series_order.unwrap_or(1));
+  let series_order = series_name.as_ref().and(series_order);
 
   // 单次持锁：读取 library_file + 更新数据库（含系列）
   let library_file = {
@@ -1629,7 +1629,7 @@ pub async fn update_book_meta(
           author.trim(),
           &tag_list,
           desc.as_deref(),
-          series,
+          series_name.as_deref().map(|n| (n, series_order)),
           None,
         ) {
           warn!("EPUB 元数据同步失败（数据库已更新）: {e}");
@@ -1773,7 +1773,7 @@ async fn store_cover(
         let series = info
           .series_name
           .as_deref()
-          .map(|n| (n, info.series_order.unwrap_or(1)));
+          .map(|n| (n, info.series_order));
         if let Err(e) = ingestion::write_epub_metadata(
           &epub_path,
           &info.title,
@@ -2214,7 +2214,7 @@ async fn sync_epub_description(
         let series = info
           .series_name
           .as_deref()
-          .map(|n| (n, info.series_order.unwrap_or(1)));
+          .map(|n| (n, info.series_order));
         if let Err(e) = ingestion::write_epub_metadata(
           &epub_path,
           &info.title,
@@ -2432,7 +2432,7 @@ pub async fn reset_book_tags(
           let series = info
             .series_name
             .as_deref()
-            .map(|n| (n, info.series_order.unwrap_or(1)));
+            .map(|n| (n, info.series_order));
           if let Err(e) = ingestion::write_epub_metadata(
             &epub_path,
             &info.title,
@@ -2523,7 +2523,7 @@ pub async fn reset_book_series(
       if let Some(lib) = AppConfig::load().library_path.as_ref() {
         let epub_path = lib.join(file);
         if epub_path.exists() {
-          let series = Some((name.as_str(), order.unwrap_or(1)));
+          let series = Some((name.as_str(), order));
           if let Err(e) = ingestion::write_epub_metadata(
             &epub_path,
             &info.title,
@@ -4075,6 +4075,71 @@ async fn run_cover_recovery(
   Ok(dto)
 }
 
+/// 旧书系列兼容修复结果。已兼容的 EPUB 不写盘。
+#[derive(Default, Serialize)]
+pub struct SeriesRepairReport {
+  scanned: usize,
+  repaired: usize,
+  failed: usize,
+  first_error: Option<String>,
+}
+
+struct SeriesCopy {
+  title: String,
+  file: String,
+  name: String,
+  order: Option<i64>,
+}
+
+fn series_copies(conn: &rusqlite::Connection, library: &str) -> rusqlite::Result<Vec<SeriesCopy>> {
+  let mut stmt = conn.prepare(
+    "SELECT title, library_file, series_name, series_order FROM books
+     WHERE library_id = ?1 AND TRIM(series_name) <> '' AND library_file <> '' ORDER BY id",
+  )?;
+  let rows = stmt.query_map([library], |row| Ok(SeriesCopy {
+    title: row.get(0)?, file: row.get(1)?, name: row.get(2)?, order: row.get(3)?,
+  }))?;
+  rows.collect()
+}
+
+fn repair_series_copies(root: &Path, books: Vec<SeriesCopy>) -> SeriesRepairReport {
+  let mut report = SeriesRepairReport { scanned: books.len(), ..Default::default() };
+  for book in books {
+    match ingestion::repair_library_series(root, &book.file, &book.name, book.order) {
+      Ok(true) => report.repaired += 1,
+      Ok(false) => {}
+      Err(e) => {
+        let message = format!("《{}》系列修复失败：{e:#}", book.title);
+        warn!("{message}");
+        report.failed += 1;
+        report.first_error.get_or_insert(message);
+      }
+    }
+  }
+  info!("书库系列修复：检查 {} 本，更新 {} 本，失败 {} 本", report.scanned, report.repaired, report.failed);
+  report
+}
+
+/// 由用户在当前书库手动触发，只根据本机数据库修复书库副本，与 WebDAV 推拉互斥。
+#[tauri::command]
+pub async fn repair_epub_series(
+  state: State<'_, Mutex<rusqlite::Connection>>,
+  registry: State<'_, SyncTaskRegistry>,
+  library_id: String,
+) -> Result<SeriesRepairReport, String> {
+  let _task = registry.start(None)?;
+  let cfg = AppConfig::load();
+  let lib = cfg.current_library().filter(|lib| lib.id == library_id)
+    .ok_or("当前书库已切换，请重新打开设置")?;
+  let root = lib.path.clone();
+  let books = {
+    let conn = state.lock().map_err(|e| e.to_string())?;
+    series_copies(&conn, &library_id).map_err(|e| e.to_string())?
+  };
+  tauri::async_runtime::spawn_blocking(move || repair_series_copies(&root, books))
+    .await.map_err(|e| e.to_string())
+}
+
 /// 手动触发封面恢复（设置页按钮；进度经 task-progress 事件实时推送）
 #[tauri::command]
 pub async fn recover_covers(
@@ -4264,6 +4329,24 @@ mod tests {
 
   fn mem_db() -> rusqlite::Connection {
     db::open_db(":memory:").unwrap()
+  }
+
+  #[test]
+  fn series_repair_only_targets_annotated_copies_in_the_current_library() {
+    let conn = mem_db();
+    for (file, library, name) in [
+      ("here.epub", "home", "系列甲"), ("else.epub", "other", "系列乙"),
+      ("unrelated.epub", "home", " "), ("", "home", "未入库"),
+    ] {
+      let id = db::insert_book(&conn, name, "", "推理小说", "original.epub", "[]").unwrap();
+      conn.execute("UPDATE books SET library_file = ?1, library_id = ?2, series_name = ?3 WHERE id = ?4",
+        rusqlite::params![file, library, name, id]).unwrap();
+    }
+    let books = series_copies(&conn, "home").unwrap();
+    assert_eq!(books.len(), 1);
+    assert_eq!(books[0].file, "here.epub");
+    assert_eq!(books[0].order, None);
+    assert_eq!(books[0].name, "系列甲");
   }
 
   #[test]

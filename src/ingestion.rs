@@ -11,6 +11,10 @@ use crate::db;
 use crate::spider::{self, ClaspBookMeta, ClaspBookSuggestion};
 use crate::utils;
 
+mod series;
+pub use series::repair_library_series;
+use series::set_epub_series;
+
 /// 自定义错误枚举
 #[derive(Error, Debug)]
 pub enum IngestionError {
@@ -1243,20 +1247,20 @@ fn interact_edit(
 //  阶段七：EPUB 写入
 // ------------------------------------------------------------------ //
 
-/// 将元数据写入 EPUB 文件（无交互确认，供 write_epub / merge 调用）
-/// 写入 dc:title / dc:creator / dc:subject / dc:description / calibre:series(_index) / 封面
+/// 写入书库副本的标题、作者、标签、简介、系列及封面。缺少卷号时只写系列名。
 pub fn write_epub_metadata(
   path: &Path,
   title: &str,
   author: &str,
   tags: &[String],
   description: Option<&str>,
-  series: Option<(&str, i64)>,
+  series: Option<(&str, Option<i64>)>,
   cover: Option<&Path>,
 ) -> Result<(), String> {
   let mut epub =
     rbook::Epub::open(path.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
 
+  set_epub_series(&mut epub, series);
   let mut editor = epub
     .edit()
     .clear_meta("dc:title")
@@ -1264,20 +1268,12 @@ pub fn write_epub_metadata(
     .clear_meta("dc:creator")
     .author(author)
     .clear_meta("dc:subject")
-    .clear_meta("dc:description")
-    .clear_meta("calibre:series")
-    .clear_meta("calibre:series_index");
+    .clear_meta("dc:description");
 
   if let Some(d) = description {
     if !d.trim().is_empty() {
       editor = editor.description(d);
     }
-  }
-
-  if let Some((name, order)) = series {
-    editor = editor
-      .meta(("calibre:series", name))
-      .meta(("calibre:series_index", order.to_string()));
   }
 
   if let Some(c) = cover {
@@ -1319,7 +1315,7 @@ fn write_epub(
   let series = meta
     .series_name
     .as_ref()
-    .map(|n| (n.as_str(), meta.series_order.unwrap_or(1)));
+    .map(|n| (n.as_str(), meta.series_order));
 
   write_epub_metadata(
     path,
@@ -2280,7 +2276,7 @@ pub fn finalize_import(
     &p.author,
     &p.tags,
     Some(p.description.as_str()).filter(|s| !s.trim().is_empty()),
-    series_tuple,
+    p.series_name.as_deref().map(|name| (name, p.series_order)),
     cover,
   )
   .map_err(IngestionError::EpubError)?;
@@ -2737,7 +2733,7 @@ mod tests {
       "绫辻行人",
       &["本格推理".to_string(), "推理小说".to_string()],
       Some("无剧透简介"),
-      Some(("馆系列", 3)),
+      Some(("馆系列", Some(3))),
       Some(&cover_path),
     )
     .unwrap();
@@ -2755,6 +2751,64 @@ mod tests {
     assert!(cover.is_some(), "封面应已嵌入 EPUB");
 
     std::fs::remove_dir_all(&dir).ok();
+  }
+
+  #[test]
+  fn test_write_epub_series_for_readest_and_calibre() {
+    use rbook::epub::metadata::{DetachedEpubMetaEntry as Meta, EpubVersion};
+
+    let dir = tempfile::tempdir().unwrap();
+    for version in [EpubVersion::EPUB2, EpubVersion::EPUB3] {
+      let path = dir.path().join("series.epub");
+      rbook::Epub::builder()
+        .version(version)
+        .identifier("urn:series")
+        .title("旧书名")
+        .language("zh")
+        .meta(Meta::meta_name("calibre:series").value("旧系列"))
+        .meta(Meta::meta_name("calibre:series_index").value("5"))
+        .meta(("calibre:series", "旧版错误属性"))
+        .meta(("calibre:series_index", "9"))
+        .meta(Meta::meta("belongs-to-collection").id("anthology").value("文集")
+          .refinement(("collection-type", "set")).refinement(("group-position", "6")))
+        .meta(Meta::meta("belongs-to-collection").id("old-series").value("旧系列")
+          .refinement(("collection-type", "series")).refinement(("group-position", "7")))
+        .chapter(rbook::epub::EpubChapter::new("ch1").xhtml_body("<p>正文</p>"))
+        .write().save(&path).unwrap();
+
+      for series in [
+        Some(("侦探 & 助手", Some(3))), Some(("侦探 & 助手", Some(3))),
+        Some(("无卷号", None)), None,
+      ] {
+        write_epub_metadata(&path, "书名", "作者", &[], None, series, None).unwrap();
+        let book = rbook::Epub::open(&path).unwrap();
+        let meta = book.metadata();
+        assert_eq!(meta.version(), version);
+        let legacy = |key| meta.by_property(key).map(|m| {
+          assert!(m.kind().is_epub2_meta(), "必须使用 name 和 content");
+          m.value().to_string()
+        }).collect::<Vec<_>>();
+        assert_eq!(legacy("calibre:series"), series.map(|s| s.0).into_iter().collect::<Vec<_>>());
+        let order = series.and_then(|s| s.1).map(|n| n.to_string());
+        assert_eq!(legacy("calibre:series_index"), order.clone().into_iter().collect::<Vec<_>>());
+        let all = meta.by_property("belongs-to-collection").collect::<Vec<_>>();
+        if version.is_epub2() {
+          assert!(all.is_empty());
+          continue;
+        }
+        assert_eq!(all.len(), 1 + usize::from(order.is_some()));
+        let other = meta.by_id("anthology").unwrap();
+        assert_eq!(other.value(), "文集");
+        assert_eq!(other.refinements().by_property("group-position").next().unwrap().value(), "6");
+        if let Some((name, Some(_))) = series {
+          let item = all.iter().find(|m| m.value() == name).unwrap();
+          assert_ne!(item.id().unwrap(), "anthology");
+          let refs = item.refinements();
+          assert_eq!(refs.by_property("collection-type").next().unwrap().value(), "series");
+          assert_eq!(refs.by_property("group-position").next().map(|m| m.value()), order.as_deref());
+        }
+      }
+    }
   }
 
   /// 静默匹配：唯一结果直接采用

@@ -112,7 +112,7 @@ books (
   status TEXT DEFAULT '想读',                    -- 想读/在读/已读（白名单校验）
   my_review TEXT, finished_date DATETIME,        -- finish 产物
   description TEXT, cover_path TEXT,             -- 增强元数据
-  series_name TEXT, series_order INTEGER,        -- calibre:series(_index) 同步写入
+  series_name TEXT, series_order INTEGER,        -- EPUB 3 系列和 Calibre 字段按卷号写入
   library_file TEXT,     -- ★ 书库内规范文件名：sync/merge/阅读器的实际数据源
   clasp_ids TEXT,        -- 来源 clasp 条目 ID 的 JSON 数组（合并本多条）
   merged_from TEXT,       -- 合并书的来源本地书籍 ID JSON 数组
@@ -166,7 +166,9 @@ EPUB（原文件只读）
  8. 逐豆瓣链接预爬：页面元数据（og:*/#info）、简介（§6）、短评（过滤 top5）
  9. 简介定稿：clasp 优先于豆瓣；多条 → LLM 融合（确认）/降级拼接
 10. 封面：OSS（Referer 伪装）→ 豆瓣 og:image（bid cookie + UA）→ EPUB 内嵌封面；内容去重落盘
-11. copy_into_library（拼音命名）→ write_epub_metadata（dc:title/creator/subject/description/calibre:series/封面嵌入书库副本）
+11. copy_into_library（拼音命名）→ write_epub_metadata（dc:title/creator/subject/description/系列/封面嵌入书库副本）
+    - `ingestion/series.rs` 使用 `meta name/content` 写入 `calibre:series` 和可选的 `calibre:series_index`。EPUB 3 有卷号时额外写入 `belongs-to-collection`，以 `refines` 关联 `collection-type=series` 和 `group-position`。无卷号时只写 Calibre 字段，避免 Readest 将仅含名称的系列简化为字符串后丢失名称。
+    - `repair_epub_series` 按当前书库的 `library_file` 补齐旧副本，复用同步任务锁。只改 OPF 系列节点，临时文件通过回读后原子替换。
 12. 入库：books + enrichment + douban_urls + 来源行 + 短评（带 source_ref）+ 封面引用 + llm_usage
 ```
 

@@ -10,6 +10,7 @@ import {
   getSettings,
   getWebDavLog,
   recoverCovers,
+  repairEpubSeries,
   resetLlmUsage,
   saveLibrary,
   saveSettings,
@@ -83,11 +84,43 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
   const [coverRecovering, setCoverRecovering] = useState(false);
   const [coverResult, setCoverResult] = useState<string | null>(null);
 
+  const [repairing, setRepairing] = useState(false);
+  const [repairResult, setRepairResult] = useState<{ id: string; message: string; failed: boolean } | null>(null);
+
+  const onRepairSeries = async (library: LibraryProfile) => {
+    if (repairing || library.id !== currentLib) return;
+    const ok = await confirm({
+      title: "修复 EPUB 系列信息",
+      message: `将「${library.title || library.name}」中已有的系列名和卷号写入书库副本，供 Readest 等阅读器识别。已兼容的书会跳过，原始文件不变。\n\n修复会改变文件指纹。请先备份阅读进度，已有的 Readest 书目可能需要重新导入。此操作不会自动同步到云端。`,
+      okLabel: "修复书库副本",
+    });
+    if (!ok) return;
+    setRepairing(true);
+    setCoverResult(null);
+    setRepairResult(null);
+    setLibError(null);
+    try {
+      const result = await repairEpubSeries(library.id);
+      const skipped = result.scanned - result.repaired - result.failed;
+      const message = result.scanned === 0
+        ? "当前书库没有已设置系列的 EPUB"
+        : `修复 ${result.repaired} 本，已兼容 ${skipped} 本` +
+          (result.failed ? `，失败 ${result.failed} 本。${result.first_error ?? ""}` : "");
+      setRepairResult({ id: library.id, message, failed: result.failed > 0 });
+      if (result.repaired) window.dispatchEvent(new CustomEvent("mna:library-refresh"));
+    } catch (e) {
+      setLibError(String(e));
+    } finally {
+      setRepairing(false);
+    }
+  };
+
   /** 手动触发封面缺失恢复（与启动自动恢复共用后端逻辑） */
   const onRecoverCovers = async () => {
     if (coverRecovering) return;
     setCoverRecovering(true);
     setCoverResult(null);
+    setRepairResult(null);
     setLibError(null);
     try {
       const r = await recoverCovers();
@@ -424,12 +457,27 @@ export default function SettingsModal({ onClose }: { onClose: () => void }) {
                 <button
                   className="btn small"
                   onClick={() => void onRecoverCovers()}
-                  disabled={coverRecovering || loading}
+                  disabled={coverRecovering || repairing || loading}
                   title="扫描全部书籍，对缺失封面按 本地缓存 → EPUB 内嵌 → 远程来源 依次恢复"
                 >
                   {coverRecovering ? "恢复中…" : "恢复缺失封面"}
                 </button>
+                {selectedLib && currentLib === selectedLib.id && (
+                  <button
+                    className="btn small"
+                    onClick={() => void onRepairSeries(selectedLib)}
+                    disabled={coverRecovering || repairing || loading}
+                    title="为当前书库副本补齐 Readest 可识别的系列和卷号"
+                  >
+                    {repairing ? "修复中…" : "修复系列信息"}
+                  </button>
+                )}
                 {coverResult && <span className="webdav-status ok">{coverResult}</span>}
+                {repairResult && repairResult.id === selectedLib?.id && (
+                  <span role="status" className={`webdav-status ${repairResult.failed ? "bad" : "ok"}`}>
+                    {repairResult.message}
+                  </span>
+                )}
               </div>
 
               {selectedLib && (

@@ -32,7 +32,9 @@ export default function StatusBadge({ status, onChange }: Props) {
 
   return (
     <span className="status-wrap" ref={wrapRef}>
-      <span
+      <button
+        type="button"
+        aria-expanded={open}
         className={`badge ${badgeClass[status] ?? "wish"} clickable`}
         title="点击切换阅读状态"
         onClick={(e) => {
@@ -41,11 +43,12 @@ export default function StatusBadge({ status, onChange }: Props) {
         }}
       >
         {status}
-      </span>
+      </button>
       {open && (
         <span className="status-menu">
           {STATUSES.map((s) => (
             <button
+              type="button"
               key={s}
               className={s === status ? "cur" : ""}
               onClick={(e) => {

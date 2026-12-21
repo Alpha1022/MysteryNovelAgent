@@ -51,7 +51,10 @@ export default function BookCardItem({
       style={{ animationDelay: `${Math.min(index * 45, 600)}ms` }}
       onClick={activate}
       onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") activate();
+        if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+          e.preventDefault();
+          activate();
+        }
       }}
     >
       {selectMode ? (

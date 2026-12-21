@@ -218,7 +218,7 @@ export default function EditMetaModal({
                   type="number"
                   value={seriesOrder}
                   min={1}
-                  placeholder="1"
+                  placeholder="可留空"
                   onChange={(e) => setSeriesOrder(e.target.value)}
                   disabled={busy || !seriesName.trim()}
                 />

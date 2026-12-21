@@ -51,6 +51,7 @@ env:
   CARGO_NET_RETRY: '5'
   RUST_BACKTRACE: '1'
   ANDROID_NDK_VERSION: 26.3.11579264
+  TAURI_CLI_VERSION: '2.13.1'
 
 jobs:
   # ------------------------------------------------------------ Windows
@@ -59,10 +60,10 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -71,11 +72,13 @@ jobs:
       - name: 安装 tauri-cli（预编译）
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-tauri
+          tool: tauri-cli@${{ env.TAURI_CLI_VERSION }}
         continue-on-error: true
       - name: 安装 tauri-cli（源码兜底）
         shell: bash
-        run: command -v cargo-tauri >/dev/null 2>&1 || cargo install --locked tauri-cli --version "^2"
+        run: |
+          command -v cargo-tauri >/dev/null 2>&1 || cargo install --locked tauri-cli --version "=$TAURI_CLI_VERSION"
+          cargo tauri --version
       - name: 前端依赖
         run: npm ci
         working-directory: frontend
@@ -86,7 +89,7 @@ jobs:
         run: |
           mkdir -p dist
           cp target/release/bundle/nsis/*-setup.exe dist/mystery-shelf-windows-x64-setup.exe
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: dist-windows
           path: dist/*
@@ -101,7 +104,7 @@ jobs:
       # AppImage 打包工具（linuxdeploy）无 FUSE 也能跑
       APPIMAGE_EXTRACT_AND_RUN: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: 安装系统依赖（webkit2gtk-4.1 为 Tauri v2 所需）
         run: |
           sudo apt-get update
@@ -114,7 +117,7 @@ jobs:
             || sudo apt-get install -y libfuse2t64 2>/dev/null || true
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -122,10 +125,12 @@ jobs:
       - name: 安装 tauri-cli（预编译）
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-tauri
+          tool: tauri-cli@${{ env.TAURI_CLI_VERSION }}
         continue-on-error: true
       - name: 安装 tauri-cli（源码兜底）
-        run: command -v cargo-tauri >/dev/null 2>&1 || cargo install --locked tauri-cli --version "^2"
+        run: |
+          command -v cargo-tauri >/dev/null 2>&1 || cargo install --locked tauri-cli --version "=$TAURI_CLI_VERSION"
+          cargo tauri --version
       - name: 前端依赖
         run: npm ci
         working-directory: frontend
@@ -136,7 +141,7 @@ jobs:
           mkdir -p dist
           cp target/release/bundle/deb/*.deb dist/mystery-shelf-linux-amd64.deb
           cp target/release/bundle/appimage/*.AppImage dist/mystery-shelf-linux-amd64.AppImage
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: dist-linux
           path: dist/*
@@ -148,17 +153,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
       - uses: swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -166,10 +171,12 @@ jobs:
       - name: 安装 tauri-cli（预编译）
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-tauri
+          tool: tauri-cli@${{ env.TAURI_CLI_VERSION }}
         continue-on-error: true
       - name: 安装 tauri-cli（源码兜底）
-        run: command -v cargo-tauri >/dev/null 2>&1 || cargo install --locked tauri-cli --version "^2"
+        run: |
+          command -v cargo-tauri >/dev/null 2>&1 || cargo install --locked tauri-cli --version "=$TAURI_CLI_VERSION"
+          cargo tauri --version
       # GitHub runner 自带 Android SDK（ANDROID_HOME 已设置），补装本项目
       # 所需组件：compileSdk 36 / build-tools / NDK（gradle 8.14 + AGP 8.11）
       - name: 验证 SDK 安装恢复脚本
@@ -210,8 +217,18 @@ jobs:
           mkdir -p dist
           APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*-release.apk" -type f | head -n1)
           if [ -z "$APK" ]; then echo "未找到构建产物 APK"; exit 1; fi
+          BT="$ANDROID_HOME/build-tools/36.0.0"
+          "$BT/apksigner" verify --verbose "$APK"
+          "$BT/zipalign" -c -P 16 4 "$APK"
+          "$BT/aapt" dump badging "$APK" > "$RUNNER_TEMP/mystery-apk-info.txt"
+          grep -F "package: name='com.mystery_novel_agent'" "$RUNNER_TEMP/mystery-apk-info.txt"
+          grep -F "versionName='${GITHUB_REF_NAME#v}'" "$RUNNER_TEMP/mystery-apk-info.txt"
+          unzip -tq "$APK"
+          for abi in arm64-v8a armeabi-v7a; do
+            unzip -Z1 "$APK" "lib/$abi/libmystery_gui_lib.so"
+          done
           cp "$APK" dist/mystery-shelf-android-universal.apk
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: dist-android
           path: dist/*
@@ -223,13 +240,13 @@ jobs:
     runs-on: macos-latest # arm64；产物为 universal（同时含 arm64 + x86_64）
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           # universal-apple-darwin 不是 rustc 目标：tauri CLI 分别构建两架构后 lipo 合并
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -237,10 +254,12 @@ jobs:
       - name: 安装 tauri-cli（预编译）
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-tauri
+          tool: tauri-cli@${{ env.TAURI_CLI_VERSION }}
         continue-on-error: true
       - name: 安装 tauri-cli（源码兜底）
-        run: command -v cargo-tauri >/dev/null 2>&1 || cargo install --locked tauri-cli --version "^2"
+        run: |
+          command -v cargo-tauri >/dev/null 2>&1 || cargo install --locked tauri-cli --version "=$TAURI_CLI_VERSION"
+          cargo tauri --version
       - name: 前端依赖
         run: npm ci
         working-directory: frontend
@@ -250,7 +269,7 @@ jobs:
         run: |
           mkdir -p dist
           cp target/universal-apple-darwin/release/bundle/dmg/*.dmg dist/mystery-shelf-macos-universal.dmg
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: dist-macos
           path: dist/*
@@ -269,12 +288,12 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
       - uses: swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -299,7 +318,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: dist
           merge-multiple: true

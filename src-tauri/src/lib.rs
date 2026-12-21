@@ -207,6 +207,7 @@ pub fn run() {
       commands::save_network_settings,
       commands::reset_llm_usage,
       commands::recover_covers,
+      commands::repair_epub_series,
       commands::llm_status,
       commands::cancel_task,
       commands::cancel_sync_task,
