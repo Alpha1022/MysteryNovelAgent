@@ -688,28 +688,14 @@ async fn run_webdav_sync(
   }
 }
 
-/// 递归复制目录内容（书库数据迁移用）
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-  std::fs::create_dir_all(dst)?;
-  for entry in std::fs::read_dir(src)? {
-    let entry = entry?;
-    let ty = entry.file_type()?;
-    let dest = dst.join(entry.file_name());
-    if ty.is_dir() {
-      copy_dir_recursive(&entry.path(), &dest)?;
-    } else {
-      std::fs::copy(entry.path(), &dest)?;
-    }
-  }
-  Ok(())
-}
-
 /// 修改书库路径
 ///
 /// `migrate = true`：将原书库目录内容（EPUB 与封面缓存）复制到新路径后切换；
 /// `migrate = false`：仅切换路径（目录内容保留不动，不要求为空）。
 #[tauri::command]
-pub fn change_library_path(id: String, new_path: String, migrate: bool) -> Result<(), String> {
+pub fn change_library_path(
+  state: State<'_, Mutex<rusqlite::Connection>>, id: String, new_path: String, migrate: bool,
+) -> Result<(), String> {
   let new_path = new_path.trim().to_string();
   if new_path.is_empty() {
     return Err("路径不能为空".into());
@@ -723,8 +709,12 @@ pub fn change_library_path(id: String, new_path: String, migrate: bool) -> Resul
   if np == old_path {
     return Ok(());
   }
-  if migrate && old_path.exists() {
-    copy_dir_recursive(&old_path, &np).map_err(|e| format!("数据迁移失败: {e}"))?;
+  if migrate {
+    if !old_path.is_dir() {
+      return Err("原书库路径不可用，已取消迁移。请检查路径和存储权限。".into());
+    }
+    mystery_novel_agent::library::migrate_library(&old_path, &np)
+      .map_err(|e| format!("数据迁移失败: {e}"))?;
     info!(
       "书库数据已迁移: {} → {}",
       old_path.display(),
@@ -733,8 +723,23 @@ pub fn change_library_path(id: String, new_path: String, migrate: bool) -> Resul
   } else {
     std::fs::create_dir_all(&np).map_err(|e| format!("目录创建失败: {e}"))?;
   }
-  lib.path = np;
-  cfg.save().map_err(|e| e.to_string())
+  lib.path = np.clone();
+  if !migrate {
+    return cfg.save().map_err(|e| e.to_string());
+  }
+  let conn = state.lock().map_err(|e| e.to_string())?;
+  let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+  db::relocate_library_covers(&tx, &id, &old_path.join("covers"), &np.join("covers"))
+    .map_err(|e| format!("更新封面位置失败: {e}"))?;
+  cfg.save().map_err(|e| e.to_string())?;
+  if let Err(e) = tx.commit() {
+    if let Some(lib) = cfg.libraries.iter_mut().find(|l| l.id == id) {
+      lib.path = old_path;
+    }
+    cfg.save().map_err(|restore| format!("封面迁移失败 {e}，书库路径回滚失败 {restore}"))?;
+    return Err(format!("封面迁移失败，已恢复原书库路径: {e}"));
+  }
+  Ok(())
 }
 
 /// 切换当前书库，返回当前书库 ID
@@ -1115,6 +1120,7 @@ pub async fn commit_import(
   if title.is_empty() {
     return Err("书名不能为空".into());
   }
+  let (series_name, series_order) = normalize_series(series_name, series_order)?;
   let mut p = cache
     .0
     .lock()
@@ -1130,15 +1136,13 @@ pub async fn commit_import(
       tag_list.push(t);
     }
   }
-  p.title = title;
+  p.title = utils::to_simplified(&title);
   p.author = author.trim().to_string();
   p.tags = tag_list;
   p.description = description.unwrap_or_default();
   // 系列：空白系列名视为无系列
-  p.series_name = series_name
-    .map(|s| s.trim().to_string())
-    .filter(|s| !s.is_empty());
-  p.series_order = p.series_name.as_ref().and(series_order);
+  p.series_name = series_name;
+  p.series_order = series_order;
 
   // 落盘为阻塞本地 IO，放到阻塞线程池避免卡 UI
   let p = tauri::async_runtime::spawn_blocking(move || {
@@ -1320,6 +1324,10 @@ pub async fn fetch_cover_image(url: String) -> Result<tauri::ipc::Response, Stri
 /// 安全校验：仅允许读取各书库 covers 目录内的图片文件。
 #[tauri::command]
 pub async fn read_cover_file(path: String) -> Result<tauri::ipc::Response, String> {
+  read_cached_cover(path).await.map(tauri::ipc::Response::new)
+}
+
+async fn read_cached_cover(path: String) -> Result<Vec<u8>, String> {
   let cfg = AppConfig::load();
   let mut allowed: Vec<PathBuf> = cfg
     .libraries
@@ -1355,7 +1363,6 @@ pub async fn read_cover_file(path: String) -> Result<tauri::ipc::Response, Strin
   })
   .await
   .map_err(|e| format!("封面读取失败: {e}"))?
-  .map(tauri::ipc::Response::new)
 }
 
 /// 递归收集目录下所有 EPUB 文件（按路径排序，供批量加书）
@@ -1392,32 +1399,27 @@ pub async fn delete_book(
   state: State<'_, Mutex<rusqlite::Connection>>,
   id: i64,
 ) -> Result<(), String> {
-  // 读取文件路径（短暂持锁）
-  let (library_file, covers_dir) = {
-    let conn = state.lock().map_err(|e| e.to_string())?;
-    let d = db::get_book_detail(&conn, id)
-      .map_err(|e| e.to_string())?
-      .ok_or_else(|| "书籍不存在".to_string())?;
-    (d.library_file, AppConfig::load().covers_dir().ok())
-  };
-
   let cfg = AppConfig::load();
-
-  // 删除书库中的 EPUB 副本（file_path 指向的原始文件不动；失败降级继续删记录）
-  if let Some(lib) = cfg.library_path.as_ref() {
-    if let Some(f) = library_file.as_deref().filter(|f| !f.is_empty()) {
-      let p = lib.join(f);
-      if p.is_file() {
-        if let Err(e) = std::fs::remove_file(&p) {
-          warn!("书库文件删除失败（继续删除记录）: {e}");
-        }
-      }
+  let conn = state.lock().map_err(|e| e.to_string())?;
+  let book = db::get_book_detail(&conn, id).map_err(|e| e.to_string())?
+    .ok_or_else(|| "书籍不存在".to_string())?;
+  let covers_dir = cfg.covers_dir().ok();
+  let copy = match ingestion::library_copy(&cfg, &book) {
+    Ok(path) => path,
+    Err(e) => {
+      warn!("无法安全定位书库副本，跳过文件删除: {e}");
+      None
+    }
+  };
+  // 数据库删除失败时保留副本。
+  let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+  let orphaned = db::delete_book(&tx, id).map_err(|e| e.to_string())?;
+  tx.commit().map_err(|e| e.to_string())?;
+  if let Some(path) = copy {
+    if let Err(e) = std::fs::remove_file(&path) {
+      warn!("书库文件删除失败: {e}");
     }
   }
-
-  // 删除记录并释放封面引用（计数归零才删文件）
-  let conn = state.lock().map_err(|e| e.to_string())?;
-  let orphaned = db::delete_book(&conn, id).map_err(|e| e.to_string())?;
   if let Some(dir) = covers_dir {
     release_cover_files(&conn, orphaned, &dir);
   }
@@ -1558,86 +1560,52 @@ pub async fn update_book_meta(
   description: Option<String>,
   series_name: Option<String>,
   series_order: Option<i64>,
-) -> Result<(), String> {
-  let title = title.trim().to_string();
-  if title.is_empty() {
-    return Err("书名不能为空".into());
-  }
-  // 标签规范化 + 当前书库固定标签
+) -> Result<Option<String>, String> {
+  let cfg = AppConfig::load();
   let mut tag_list = utils::split_tags(&tags);
-  for t in AppConfig::load().default_tags() {
+  for t in cfg.default_tags() {
     if !tag_list.contains(&t) {
       tag_list.push(t);
     }
   }
-  let desc = description.map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
-  // 系列：空白系列名视为无系列
-  let series_name = series_name
-    .map(|s| s.trim().to_string())
-    .filter(|s| !s.is_empty());
-  let series_order = series_name.as_ref().and(series_order);
+  let (name, order) = normalize_series(series_name, series_order)?;
+  let conn = state.lock().map_err(|e| e.to_string())?;
+  ingestion::edit_book(&conn, &cfg, id, |book| {
+    book.title = utils::to_simplified(title.trim());
+    book.author = author.trim().to_string();
+    book.tags = utils::join_tags(&tag_list);
+    book.description = description.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    book.series_name = name;
+    book.series_order = order;
+  }).map_err(|e| e.to_string())
+}
 
-  // 单次持锁：读取 library_file + 更新数据库（含系列）
-  let library_file = {
-    let conn = state.lock().map_err(|e| e.to_string())?;
-    let d = db::get_book_detail(&conn, id)
-      .map_err(|e| e.to_string())?
-      .ok_or_else(|| "书籍不存在".to_string())?;
-    db::update_book_meta(&conn, id, &title, author.trim(), &utils::join_tags(&tag_list), desc.as_deref())
-      .map_err(|e| e.to_string())?;
-    db::set_book_series(&conn, id, series_name.as_deref(), series_order)
-      .map_err(|e| e.to_string())?;
-    d.library_file
-  };
-
-  // 同步 EPUB 书库副本（不修改原文件；失败仅降级更新数据库）
-  if let Some(file) = library_file.as_deref().filter(|f| !f.is_empty()) {
-    if let Some(lib) = AppConfig::load().library_path.as_ref() {
-      let series = series_name.as_deref().map(|n| (n, series_order.unwrap_or(1)));
-
-      // 书名/作者变更 → 按命名规则重命名书库文件
-      let mut epub_path = lib.join(file);
-      let new_name = mystery_novel_agent::library::to_ascii_filename(
-        author.trim(),
-        &title,
-        series,
-      );
-      if new_name != file {
-        let dest = mystery_novel_agent::library::resolve_collision(&lib, &new_name);
-        if std::fs::rename(&epub_path, &dest).is_ok() {
-          info!("书库文件已重命名: {file} → {}", dest.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-          epub_path = dest;
-          let conn = state.lock().map_err(|e| e.to_string())?;
-          conn
-            .execute(
-              "UPDATE books SET library_file = ?1 WHERE id = ?2",
-              rusqlite::params![
-                epub_path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-                id
-              ],
-            )
-            .map_err(|e| e.to_string())?;
-        } else {
-          warn!("书库文件重命名失败（保留原文件名）: {file}");
-        }
-      }
-
-      if epub_path.exists() {
-        if let Err(e) = ingestion::write_epub_metadata(
-          &epub_path,
-          &title,
-          author.trim(),
-          &tag_list,
-          desc.as_deref(),
-          series_name.as_deref().map(|n| (n, series_order)),
-          None,
-        ) {
-          warn!("EPUB 元数据同步失败（数据库已更新）: {e}");
-        }
-      }
-    }
+fn normalize_series(
+  name: Option<String>, order: Option<i64>,
+) -> Result<(Option<String>, Option<i64>), String> {
+  let name = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+  let order = name.as_ref().and(order);
+  if order.is_some_and(|n| n < 1) {
+    return Err("卷号可以留空，填写时须为正整数".into());
   }
-  Ok(())
+  Ok((name, order))
+}
+
+/// 显式采用指定来源的全部作者，保留书架上其他字段的最新值。
+#[tauri::command]
+pub async fn set_source_as_author(
+  state: State<'_, Mutex<rusqlite::Connection>>,
+  book_id: i64, kind: String, ref_key: String,
+) -> Result<(String, Option<String>), String> {
+  let conn = state.lock().map_err(|e| e.to_string())?;
+  let author = db::list_sources(&conn, book_id).map_err(|e| e.to_string())?
+    .into_iter().find(|s| s.kind == kind && s.ref_key == ref_key)
+    .and_then(|s| s.author).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    .ok_or_else(|| "没有找到作者，请先重新获取该来源".to_string())?;
+  let warning = ingestion::edit_book(&conn, &AppConfig::load(), book_id, |book| {
+    book.author.clone_from(&author);
+  }).map_err(|e| e.to_string())?;
+  Ok((author, warning))
 }
 
 /// 上传封面支持的图片格式
@@ -1657,47 +1625,22 @@ pub struct CoverUpdateDto {
   pub cover_path: String,
 }
 
-/// 封面同步所需的书籍元数据（详情行中与本任务相关的字段）
-struct CoverSyncInfo {
-  title: String,
-  author: String,
-  tags: String,
-  description: Option<String>,
-  series_name: Option<String>,
-  series_order: Option<i64>,
-  library_file: Option<String>,
-}
-
-/// 读取封面同步所需的书籍元数据（短暂持锁调用）
-fn read_cover_sync_info(
-  conn: &rusqlite::Connection,
-  book_id: i64,
-) -> Result<CoverSyncInfo, String> {
-  let d = db::get_book_detail(conn, book_id)
-    .map_err(|e| e.to_string())?
-    .ok_or_else(|| "书籍不存在".to_string())?;
-  Ok(CoverSyncInfo {
-    title: d.title,
-    author: d.author,
-    tags: d.tags,
-    description: d.description,
-    series_name: d.series_name,
-    series_order: d.series_order,
-    library_file: d.library_file,
-  })
-}
-
-/// 释放封面引用；计数归零且无残留引用时删除缓存文件（仅限 covers 目录内）
+/// 数据库操作已经扣除了引用，移除文件前只复查，不再次减计数。
 fn release_cover_file(conn: &rusqlite::Connection, path: &str, covers_dir: &Path) {
-  match db::cover_ref_release(conn, path) {
-    Ok(true) => {
-      let p = Path::new(path);
-      if p.starts_with(covers_dir) && p.is_file() {
-        let _ = std::fs::remove_file(p);
+  let file = Path::new(path);
+  if file.parent() != Some(covers_dir) || !file.is_file()
+    || !file.file_name().and_then(|f| f.to_str()).is_some_and(db::is_cover_name)
+  {
+    return;
+  }
+  match db::cover_has_ref(conn, path) {
+    Ok(false) => {
+      if let Err(e) = std::fs::remove_file(file) {
+        warn!("清理封面缓存失败 [{path}]: {e}");
       }
     }
-    Ok(false) => {}
-    Err(e) => warn!("封面引用释放失败 [{path}]: {e}"),
+    Ok(true) => {}
+    Err(e) => warn!("封面引用检查失败 [{path}]: {e}"),
   }
 }
 
@@ -1717,23 +1660,7 @@ pub fn cleanup_covers_dir(conn: &rusqlite::Connection, dir: &Path) {
   if cfg.libraries.iter().any(|l| l.webdav.enabled && (shared || l.path.join("covers") == dir)) {
     return;
   }
-  let Ok(entries) = std::fs::read_dir(dir) else {
-    return;
-  };
-  for entry in entries.flatten() {
-    let p = entry.path();
-    if !p.is_file() {
-      continue;
-    }
-    let s = p.to_string_lossy().into_owned();
-    match db::cover_has_ref(conn, &s) {
-      Ok(true) => {}
-      Ok(false) => {
-        let _ = std::fs::remove_file(&p);
-      }
-      Err(e) => warn!("封面引用检查失败 [{s}]: {e}"),
-    }
-  }
+  db::cleanup_unreferenced_covers(conn, dir);
 }
 
 /// 封面字节落盘 → 同步 EPUB 副本嵌入封面 → 更新数据库（引用计数转移）
@@ -1745,12 +1672,6 @@ async fn store_cover(
   bytes: Vec<u8>,
   ext: &str,
 ) -> Result<CoverUpdateDto, String> {
-  // 读取书籍信息（短暂持锁，读完立即释放）
-  let info = {
-    let conn = state.lock().map_err(|e| e.to_string())?;
-    read_cover_sync_info(&conn, book_id)?
-  };
-
   let cfg = AppConfig::load();
   let dir = match cfg.covers_dir() {
     Ok(d) => d,
@@ -1765,37 +1686,16 @@ async fn store_cover(
     .map_err(|e| format!("封面写入失败: {e}"))?;
   let new_cover = dest.to_string_lossy().into_owned();
 
-  // 同步 EPUB 书库副本的嵌入封面（目标为副本，原文件不动；失败仅降级更新 DB）
-  if let Some(file) = info.library_file.as_deref().filter(|f| !f.is_empty()) {
-    if let Some(lib) = cfg.library_path.as_ref() {
-      let epub_path = lib.join(file);
-      if epub_path.exists() {
-        let series = info
-          .series_name
-          .as_deref()
-          .map(|n| (n, info.series_order));
-        if let Err(e) = ingestion::write_epub_metadata(
-          &epub_path,
-          &info.title,
-          &info.author,
-          &utils::split_tags(&info.tags),
-          info.description.as_deref(),
-          series,
-          Some(&dest),
-        ) {
-          warn!("EPUB 嵌入封面更新失败（仅更新数据库）: {e}");
-        }
-      }
-    }
+  let conn = state.lock().map_err(|e| e.to_string())?;
+  let book = db::get_book_detail(&conn, book_id).map_err(|e| e.to_string())?
+    .ok_or_else(|| "书籍不存在".to_string())?;
+  let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+  let orphaned = db::update_book_cover(&tx, book_id, &new_cover).map_err(|e| e.to_string())?;
+  tx.commit().map_err(|e| e.to_string())?;
+  if let Err(e) = ingestion::sync_book_copy(&cfg, &book, Some(&dest)) {
+    warn!("EPUB 嵌入封面更新失败（仅更新数据库）: {e}");
   }
-
-  // 数据库更新（新封面登记引用，旧封面释放；归零时删除文件）
-  let orphaned = {
-    let conn = state.lock().map_err(|e| e.to_string())?;
-    db::update_book_cover(&conn, book_id, &new_cover).map_err(|e| e.to_string())?
-  };
   if let Some(old) = orphaned {
-    let conn = state.lock().map_err(|e| e.to_string())?;
     release_cover_file(&conn, &old, &dir);
   }
   Ok(CoverUpdateDto { cover_path: new_cover })
@@ -1871,6 +1771,7 @@ pub struct SourceDto {
   /// 系列信息（仅 claspclub 来源有；旧数据可能为 None）
   pub series_name: Option<String>,
   pub series_order: Option<i64>,
+  pub tags: Vec<String>,
   pub editions: Vec<EditionCoverDto>,
 }
 
@@ -1891,6 +1792,7 @@ fn source_row_to_dto(row: db::SourceRow) -> SourceDto {
     summary: row.summary,
     series_name: row.series_name,
     series_order: row.series_order,
+    tags: row.tags.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default(),
     editions,
   }
 }
@@ -1909,56 +1811,6 @@ pub fn list_sources(
       .map(source_row_to_dto)
       .collect(),
   )
-}
-
-/// 追加来源项目（含短评入库）并回写 books 来源列
-async fn append_pending_sources(
-  state: &State<'_, Mutex<rusqlite::Connection>>,
-  book_id: i64,
-  kind: &str,
-  items: Vec<ingestion::PendingSource>,
-) -> Result<(), String> {
-  let conn = state.lock().map_err(|e| e.to_string())?;
-  let start = db::list_sources(&conn, book_id)
-    .map_err(|e| e.to_string())?
-    .iter()
-    .filter(|s| s.kind == kind)
-    .count() as i64;
-  let source_name = if kind == "clasp" { "claspclub" } else { "豆瓣" };
-  for (i, s) in items.iter().enumerate() {
-    db::insert_source(
-      &conn,
-      book_id,
-      kind,
-      &s.ref_key,
-      start + i as i64,
-      s.title.as_deref(),
-      s.author.as_deref(),
-      s.cover_url.as_deref(),
-      s.cover_path
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .as_deref(),
-      s.summary.as_deref(),
-      s.tags.as_deref().and_then(|t| serde_json::to_string(t).ok()).as_deref(),
-      s.series.as_ref().map(|(n, _)| n.as_str()),
-      s.series.as_ref().and_then(|(_, o)| *o),
-      s.editions_json.as_deref(),
-    )
-    .map_err(|e| e.to_string())?;
-    for c in &s.comments {
-      let _ = db::insert_comment(
-        &conn,
-        book_id,
-        c.rating,
-        &c.content,
-        c.usefulness,
-        source_name,
-        Some(&s.ref_key),
-      );
-    }
-  }
-  db::sync_book_source_columns(&conn, book_id).map_err(|e| e.to_string())
 }
 
 /// 从 claspclub 页面链接或纯 ID 提取条目 ID
@@ -2002,7 +1854,7 @@ pub async fn add_clasp_sources(
     return Err("未提供有效的 claspclub 条目".into());
   }
 
-  let client = ingestion::gui_http_client();
+  let client = ingestion::gui_http_client().map_err(|e| e.to_string())?;
 
   // 已有来源（避免重复添加）
   let existing: Vec<db::SourceRow> = {
@@ -2019,7 +1871,9 @@ pub async fn add_clasp_sources(
     let ps = ingestion::crawl_clasp_source(&client, id).await;
     // 豆瓣项目自动按顺序补充（无对应豆瓣页时跳过）
     if let Some(u) = ps.douban_url.clone() {
-      let already = existing.iter().any(|s| s.kind == "douban" && s.ref_key == u)
+      let u = spider::douban_subject_id(&u).map(|id| spider::douban_book_url(&id)).unwrap_or(u);
+      let already = existing.iter().any(|s| s.kind == "douban" && (s.ref_key == u ||
+        spider::douban_subject_id(&u).is_some_and(|id| spider::douban_subject_id(&s.ref_key) == Some(id))))
         || new_douban_urls.contains(&u);
       if !already {
         new_douban_urls.push(u);
@@ -2038,49 +1892,36 @@ pub async fn add_clasp_sources(
     .flatten()
     .collect();
 
-  append_pending_sources(&state, book_id, "clasp", new_clasp).await?;
-  if !new_tags.is_empty() {
-    let conn = state.lock().map_err(|e| e.to_string())?;
-    let mut cur: Vec<String> = db::get_book_detail(&conn, book_id)
-      .map_err(|e| e.to_string())?
-      .map(|d| utils::split_tags(&d.tags))
-      .unwrap_or_default();
-    for t in new_tags {
-      if !cur.contains(&t) {
-        cur.push(t);
-      }
-    }
-    for t in AppConfig::load().default_tags() {
-      if !cur.contains(&t) {
-        cur.push(t);
-      }
-    }
-    db::set_book_tags(&conn, book_id, &utils::join_tags(&cur)).map_err(|e| e.to_string())?;
-  }
-
-  // 动态更新系列：所有 clasp 来源系列一致时自动设为书的系列（与导入继承规则一致）
-  {
-    let conn = state.lock().map_err(|e| e.to_string())?;
-    let rows = db::list_sources(&conn, book_id).map_err(|e| e.to_string())?;
-    let pairs: Vec<(String, Option<i64>)> = rows
-      .iter()
-      .filter(|s| s.kind == "clasp")
-      .filter_map(|s| s.series_name.clone().map(|n| (n, s.series_order)))
-      .collect();
-    if let Some((name, order)) = ingestion::inherit_series(&pairs) {
-      db::set_book_series(&conn, book_id, Some(name.as_str()), order)
-        .map_err(|e| e.to_string())?;
-    }
-  }
-
-  // 新增豆瓣链接按 clasp 顺序爬取并追加
-  let mut new_douban: Vec<ingestion::PendingSource> = Vec::new();
+  // 拉取过程不持数据库锁。两个来源列表、所有短评和旧版索引一次提交。
+  let mut new_douban = Vec::new();
   for url in &new_douban_urls {
-    let ps = ingestion::crawl_douban_source(&client, url).await;
-    new_douban.push(ps);
+    new_douban.push(ingestion::crawl_douban_source(&client, url).await);
   }
-  if !new_douban.is_empty() {
-    append_pending_sources(&state, book_id, "douban", new_douban).await?;
+  {
+    let cfg = AppConfig::load();
+    let conn = state.lock().map_err(|e| e.to_string())?;
+    ingestion::persist_sources(&conn, book_id, &new_clasp, &new_douban)
+      .map_err(|e| e.to_string())?;
+    let rows = db::list_sources(&conn, book_id).map_err(|e| e.to_string())?;
+    let pairs = rows.iter().filter(|s| s.kind == "clasp")
+      .map(|s| s.series_name.clone().map(|n| (n, s.series_order)))
+      .collect::<Option<Vec<_>>>();
+    ingestion::edit_book(&conn, &cfg, book_id, |book| {
+      let mut tags = utils::split_tags(&book.tags);
+      for t in new_tags.into_iter().chain(cfg.default_tags()) {
+        if !tags.contains(&t) {
+          tags.push(t);
+        }
+      }
+      book.tags = utils::join_tags(&tags);
+      // 已经手动设定的系列（包括留空的卷号）只有点「重设系列」才覆盖。
+      if book.series_name.is_none() {
+        if let Some((name, order)) = pairs.as_deref().and_then(ingestion::inherit_series) {
+          book.series_name = Some(name);
+          book.series_order = order;
+        }
+      }
+    }).map_err(|e| e.to_string())?;
   }
 
   list_sources(state, book_id)
@@ -2099,11 +1940,10 @@ pub async fn add_douban_sources(
     if u.is_empty() {
       continue;
     }
-    if !u.contains("book.douban.com/subject/") {
-      return Err(format!("不是有效的豆瓣书籍链接: {u}"));
-    }
-    if !urls.contains(&u.to_string()) {
-      urls.push(u.to_string());
+    let id = spider::douban_subject_id(u).ok_or_else(|| format!("无效的豆瓣书籍链接: {u}"))?;
+    let url = spider::douban_book_url(&id);
+    if !urls.contains(&url) {
+      urls.push(url);
     }
   }
   if urls.is_empty() {
@@ -2114,11 +1954,12 @@ pub async fn add_douban_sources(
     let conn = state.lock().map_err(|e| e.to_string())?;
     db::list_sources(&conn, book_id).map_err(|e| e.to_string())?
   };
-  let client = ingestion::gui_http_client();
+  let client = ingestion::gui_http_client().map_err(|e| e.to_string())?;
 
   let mut new_items: Vec<ingestion::PendingSource> = Vec::new();
   for url in urls {
-    if existing.iter().any(|s| s.kind == "douban" && s.ref_key == url) {
+    if existing.iter().any(|s| s.kind == "douban" &&
+      spider::douban_subject_id(&s.ref_key) == spider::douban_subject_id(&url)) {
       continue;
     }
     new_items
@@ -2127,7 +1968,10 @@ pub async fn add_douban_sources(
   if new_items.is_empty() {
     return Err("链接均已存在".into());
   }
-  append_pending_sources(&state, book_id, "douban", new_items).await?;
+  {
+    let conn = state.lock().map_err(|e| e.to_string())?;
+    ingestion::persist_sources(&conn, book_id, &[], &new_items).map_err(|e| e.to_string())?;
+  }
   list_sources(state, book_id)
 }
 
@@ -2143,8 +1987,15 @@ pub fn save_source_order(
     return Err("无效的来源类别".into());
   }
   let conn = state.lock().map_err(|e| e.to_string())?;
-  db::reorder_sources(&conn, book_id, &kind, &refs).map_err(|e| e.to_string())?;
-  db::sync_book_source_columns(&conn, book_id).map_err(|e| e.to_string())
+  let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+  let current = db::list_sources(&tx, book_id).map_err(|e| e.to_string())?
+    .into_iter().filter(|s| s.kind == kind).map(|s| s.ref_key).collect::<std::collections::HashSet<_>>();
+  if refs.len() != current.len() || refs.iter().cloned().collect::<std::collections::HashSet<_>>() != current {
+    return Err("来源列表已变动，请重新打开来源管理".into());
+  }
+  db::reorder_sources(&tx, book_id, &kind, &refs).map_err(|e| e.to_string())?;
+  db::sync_book_source_columns(&tx, book_id).map_err(|e| e.to_string())?;
+  tx.commit().map_err(|e| e.to_string())
 }
 
 /// 删除单个来源项目（其抓取的短评一并删除；封面按引用计数清理）
@@ -2157,9 +2008,11 @@ pub fn delete_source(
 ) -> Result<Vec<SourceDto>, String> {
   {
     let conn = state.lock().map_err(|e| e.to_string())?;
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let (_, orphaned) =
-      db::delete_source(&conn, book_id, &kind, &ref_key).map_err(|e| e.to_string())?;
-    db::sync_book_source_columns(&conn, book_id).map_err(|e| e.to_string())?;
+      db::delete_source(&tx, book_id, &kind, &ref_key).map_err(|e| e.to_string())?;
+    db::sync_book_source_columns(&tx, book_id).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
     if let Ok(dir) = AppConfig::load().covers_dir() {
       release_cover_files(&conn, orphaned, &dir);
     }
@@ -2176,8 +2029,10 @@ pub fn clear_sources(
 ) -> Result<Vec<SourceDto>, String> {
   {
     let conn = state.lock().map_err(|e| e.to_string())?;
-    let orphaned = db::clear_sources(&conn, book_id, &kind).map_err(|e| e.to_string())?;
-    db::sync_book_source_columns(&conn, book_id).map_err(|e| e.to_string())?;
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let orphaned = db::clear_sources(&tx, book_id, &kind).map_err(|e| e.to_string())?;
+    db::sync_book_source_columns(&tx, book_id).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
     if let Ok(dir) = AppConfig::load().covers_dir() {
       release_cover_files(&conn, orphaned, &dir);
     }
@@ -2185,150 +2040,43 @@ pub fn clear_sources(
   list_sources(state, book_id)
 }
 
-/// 从书库 EPUB 副本定位参数同步简介（封面保持不变；失败仅告警）
-async fn sync_epub_description(
-  state: &State<'_, Mutex<rusqlite::Connection>>,
-  book_id: i64,
-  description: Option<&str>,
-) {
-  let info = {
-    let conn = match state.lock() {
-      Ok(c) => c,
-      Err(e) => {
-        warn!("读取书籍信息失败（跳过 EPUB 简介）: {e}");
-        return;
-      }
-    };
-    match read_cover_sync_info(&conn, book_id) {
-      Ok(i) => i,
-      Err(e) => {
-        warn!("读取书籍信息失败（跳过 EPUB 简介）: {e}");
-        return;
-      }
-    }
-  };
-  if let Some(file) = info.library_file.as_deref().filter(|f| !f.is_empty()) {
-    if let Some(lib) = AppConfig::load().library_path.as_ref() {
-      let epub_path = lib.join(file);
-      if epub_path.exists() {
-        let series = info
-          .series_name
-          .as_deref()
-          .map(|n| (n, info.series_order));
-        if let Err(e) = ingestion::write_epub_metadata(
-          &epub_path,
-          &info.title,
-          &info.author,
-          &utils::split_tags(&info.tags),
-          description,
-          series,
-          None,
-        ) {
-          warn!("EPUB 简介同步失败（数据库已更新）: {e}");
-        }
-      }
+async fn refresh_source(
+  state: State<'_, Mutex<rusqlite::Connection>>,
+  book_id: i64, kind: String, ref_key: String, with_comments: bool,
+) -> Result<(usize, Option<String>), String> {
+  let client = ingestion::gui_http_client().map_err(|e| e.to_string())?;
+  let (ps, warning) = ingestion::fetch_source_data(&client, &kind, &ref_key, with_comments)
+    .await.map_err(|e| {
+      warn!("来源刷新失败 [{ref_key}]: {e}");
+      e.to_string()
+    })?;
+  let conn = state.lock().map_err(|e| e.to_string())?;
+  let orphaned = ingestion::save_source_refresh(&conn, book_id, &kind, &ps)
+    .map_err(|e| e.to_string())?;
+  if !orphaned.is_empty() {
+    if let Ok(dir) = AppConfig::load().covers_dir() {
+      release_cover_files(&conn, orphaned, &dir);
     }
   }
+  Ok((ps.comments.len(), warning))
 }
 
-/// 重新爬取单个来源项目的短评（同时刷新其元数据/封面/简介/版本封面）
+/// 重新获取单个来源的资料及短评，单独报告短评失败。
 #[tauri::command]
 pub async fn refresh_source_comments(
   state: State<'_, Mutex<rusqlite::Connection>>,
-  book_id: i64,
-  kind: String,
-  ref_key: String,
-) -> Result<usize, String> {
-  let client = ingestion::gui_http_client();
-  let ps = match kind.as_str() {
-    "clasp" => ingestion::crawl_clasp_source(&client, &ref_key).await,
-    "douban" => ingestion::crawl_douban_source(&client, &ref_key).await,
-    _ => return Err("无效的来源类别".into()),
-  };
-  let count = ps.comments.len();
-  {
-    let conn = state.lock().map_err(|e| e.to_string())?;
-    // 替换短评（个人/AI 书评不受影响）
-    db::delete_comments_for_source(&conn, book_id, &ref_key).map_err(|e| e.to_string())?;
-    let source_name = if kind == "clasp" { "claspclub" } else { "豆瓣" };
-    for c in &ps.comments {
-      let _ = db::insert_comment(
-        &conn,
-        book_id,
-        c.rating,
-        &c.content,
-        c.usefulness,
-        source_name,
-        Some(&ref_key),
-      );
-    }
-    // 刷新来源行元数据（书名/作者/封面/简介/标签/版本封面；变化时转移引用）
-    let orphaned = db::update_source_meta(
-      &conn,
-      book_id,
-      &kind,
-      &ref_key,
-      ps.title.as_deref(),
-      ps.author.as_deref(),
-      ps.cover_url.as_deref(),
-      ps.cover_path
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .as_deref(),
-      ps.summary.as_deref(),
-      ps.tags.as_deref().and_then(|t| serde_json::to_string(t).ok()).as_deref(),
-      ps.series.as_ref().map(|(n, _)| n.as_str()),
-      ps.series.as_ref().and_then(|(_, o)| *o),
-      ps.editions_json.as_deref(),
-    )
-    .map_err(|e| e.to_string())?;
-    if let Ok(dir) = AppConfig::load().covers_dir() {
-      release_cover_files(&conn, orphaned, &dir);
-    }
-  }
-  Ok(count)
+  book_id: i64, kind: String, ref_key: String,
+) -> Result<(usize, Option<String>), String> {
+  refresh_source(state, book_id, kind, ref_key, true).await
 }
 
-/// 更新来源项目数据：重新爬取元数据（书名/作者/封面/简介/版本封面/标签；不动短评）
+/// 只刷新来源资料，保留原短评。
 #[tauri::command]
 pub async fn refresh_source_meta(
   state: State<'_, Mutex<rusqlite::Connection>>,
-  book_id: i64,
-  kind: String,
-  ref_key: String,
+  book_id: i64, kind: String, ref_key: String,
 ) -> Result<(), String> {
-  let client = ingestion::gui_http_client();
-  let ps = match kind.as_str() {
-    "clasp" => ingestion::crawl_clasp_source(&client, &ref_key).await,
-    "douban" => ingestion::crawl_douban_source(&client, &ref_key).await,
-    _ => return Err("无效的来源类别".into()),
-  };
-  {
-    let conn = state.lock().map_err(|e| e.to_string())?;
-    let orphaned = db::update_source_meta(
-      &conn,
-      book_id,
-      &kind,
-      &ref_key,
-      ps.title.as_deref(),
-      ps.author.as_deref(),
-      ps.cover_url.as_deref(),
-      ps.cover_path
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .as_deref(),
-      ps.summary.as_deref(),
-      ps.tags.as_deref().and_then(|t| serde_json::to_string(t).ok()).as_deref(),
-      ps.series.as_ref().map(|(n, _)| n.as_str()),
-      ps.series.as_ref().and_then(|(_, o)| *o),
-      ps.editions_json.as_deref(),
-    )
-    .map_err(|e| e.to_string())?;
-    if let Ok(dir) = AppConfig::load().covers_dir() {
-      release_cover_files(&conn, orphaned, &dir);
-    }
-  }
-  Ok(())
+  refresh_source(state, book_id, kind, ref_key, false).await.map(|_| ())
 }
 
 /// 重设书籍标签：按当前 claspclub 来源的标签并集 + 书库默认标签重建
@@ -2362,40 +2110,16 @@ pub async fn reset_book_tags(
     let list = match stored {
       Some(l) => l,
       None => {
-        // 旧数据缺标签：回拉详情补齐（标签与系列一并写回来源行）
-        let detail = spider::fetch_book_detail(&client, &ref_key)
-          .await
-          .map_err(|e| format!("获取来源 {ref_key} 标签失败: {e}"))?;
-        let list: Vec<String> = detail
-          .tags
-          .iter()
-          .map(|t| t.name.trim().to_string())
-          .filter(|t| !t.is_empty())
-          .collect();
-        let series = detail.series.and_then(|s| {
-          s.name
-            .map(|n| n.trim().to_string())
-            .filter(|n| !n.is_empty())
-            .map(|n| (n, s.order))
-        });
-        {
-          let conn = state.lock().map_err(|e| e.to_string())?;
-          let _ = db::update_source_meta(
-            &conn,
-            book_id,
-            "clasp",
-            &ref_key,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(&serde_json::to_string(&list).unwrap_or_default()),
-            series.as_ref().map(|(n, _)| n.as_str()),
-            series.as_ref().and_then(|(_, o)| *o),
-            None,
-          );
-        }
+        // 只补标签，避免顺手清空缓存封面、版本和系列。
+        let detail = spider::fetch_book_detail(client.as_ref().map_err(|e| e.to_string())?, &ref_key)
+          .await.map_err(|e| format!("获取来源 {ref_key} 标签失败: {e}"))?;
+        let list: Vec<String> = detail.tags.iter().map(|t| t.name.trim().to_string())
+          .filter(|t| !t.is_empty()).collect();
+        let conn = state.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+          "UPDATE sources SET tags=?1 WHERE book_id=?2 AND kind='clasp' AND ref=?3",
+          rusqlite::params![serde_json::to_string(&list).map_err(|e| e.to_string())?, book_id, ref_key],
+        ).map_err(|e| e.to_string())?;
         list
       }
     };
@@ -2405,49 +2129,19 @@ pub async fn reset_book_tags(
       }
     }
   }
-  // 2. 保证书库默认标签
-  for t in AppConfig::load().default_tags() {
+  if tags.is_empty() {
+    return Err("claspclub 来源不含标签，已保留原标签".into());
+  }
+  let cfg = AppConfig::load();
+  for t in cfg.default_tags() {
     if !tags.contains(&t) {
       tags.push(t);
     }
   }
-  if tags.is_empty() {
-    return Err("claspclub 来源不含任何标签信息".into());
-  }
-
-  // 3. 入库 + 同步 EPUB 副本
-  {
-    let conn = state.lock().map_err(|e| e.to_string())?;
-    db::set_book_tags(&conn, book_id, &utils::join_tags(&tags)).map_err(|e| e.to_string())?;
-  }
-  let info = {
-    let conn = state.lock().map_err(|e| e.to_string())?;
-    read_cover_sync_info(&conn, book_id)
-  };
-  if let Ok(info) = info {
-    if let Some(file) = info.library_file.as_deref().filter(|f| !f.is_empty()) {
-      if let Some(lib) = AppConfig::load().library_path.as_ref() {
-        let epub_path = lib.join(file);
-        if epub_path.exists() {
-          let series = info
-            .series_name
-            .as_deref()
-            .map(|n| (n, info.series_order));
-          if let Err(e) = ingestion::write_epub_metadata(
-            &epub_path,
-            &info.title,
-            &info.author,
-            &tags,
-            info.description.as_deref(),
-            series,
-            None,
-          ) {
-            warn!("EPUB 标签同步失败（数据库已更新）: {e}");
-          }
-        }
-      }
-    }
-  }
+  let conn = state.lock().map_err(|e| e.to_string())?;
+  ingestion::edit_book(&conn, &cfg, book_id, |b| {
+    b.tags = utils::join_tags(&tags);
+  }).map_err(|e| e.to_string())?;
   Ok(tags)
 }
 
@@ -2461,7 +2155,7 @@ pub async fn reset_book_series(
 ) -> Result<(String, Option<i64>), String> {
   // 1. 读取 clasp 来源系列（持锁收集，缺失项释放锁后回拉详情补齐）
   let client = ingestion::gui_http_client();
-  let clasp_series: Vec<(String, Option<(String, Option<i64>)>)> = {
+  let clasp_series: Vec<_> = {
     let conn = state.lock().map_err(|e| e.to_string())?;
     db::list_sources(&conn, book_id)
       .map_err(|e| e.to_string())?
@@ -2483,7 +2177,7 @@ pub async fn reset_book_series(
     let pair = match stored {
       Some(p) => Some(p),
       None => {
-        let detail = spider::fetch_book_detail(&client, &ref_key)
+        let detail = spider::fetch_book_detail(client.as_ref().map_err(|e| e.to_string())?, &ref_key)
           .await
           .map_err(|e| format!("获取来源 {ref_key} 系列失败: {e}"))?;
         let pair = detail.series.and_then(|s| {
@@ -2494,14 +2188,16 @@ pub async fn reset_book_series(
         });
         if let Some((name, order)) = &pair {
           let conn = state.lock().map_err(|e| e.to_string())?;
-          let _ = db::update_source_series(&conn, book_id, "clasp", &ref_key, Some(name), *order);
+          db::update_source_series(&conn, book_id, "clasp", &ref_key, Some(name), *order)
+            .map_err(|e| e.to_string())?;
         }
         pair
       }
     };
-    if let Some(p) = pair {
-      pairs.push(p);
-    }
+    let Some(pair) = pair else {
+      return Err("部分来源没有系列信息，已保留原系列".into());
+    };
+    pairs.push(pair);
   }
 
   // 2. 继承规则判定（与导入一致：系列信息一致才采用）
@@ -2509,36 +2205,11 @@ pub async fn reset_book_series(
     return Err("claspclub 来源的系列信息不一致或缺失，无法自动重设".into());
   };
 
-  // 3. 入库 + 同步 EPUB 副本（无卷号时写入 EPUB 默认卷号 1，与导入行为一致）
-  {
-    let conn = state.lock().map_err(|e| e.to_string())?;
-    db::set_book_series(&conn, book_id, Some(name.as_str()), order).map_err(|e| e.to_string())?;
-  }
-  let info = {
-    let conn = state.lock().map_err(|e| e.to_string())?;
-    read_cover_sync_info(&conn, book_id)
-  };
-  if let Ok(info) = info {
-    if let Some(file) = info.library_file.as_deref().filter(|f| !f.is_empty()) {
-      if let Some(lib) = AppConfig::load().library_path.as_ref() {
-        let epub_path = lib.join(file);
-        if epub_path.exists() {
-          let series = Some((name.as_str(), order));
-          if let Err(e) = ingestion::write_epub_metadata(
-            &epub_path,
-            &info.title,
-            &info.author,
-            &utils::split_tags(&info.tags),
-            info.description.as_deref(),
-            series,
-            None,
-          ) {
-            warn!("EPUB 系列同步失败（数据库已更新）: {e}");
-          }
-        }
-      }
-    }
-  }
+  let conn = state.lock().map_err(|e| e.to_string())?;
+  ingestion::edit_book(&conn, &AppConfig::load(), book_id, |b| {
+    b.series_name = Some(name.clone());
+    b.series_order = order;
+  }).map_err(|e| e.to_string())?;
   Ok((name, order))
 }
 
@@ -2551,6 +2222,16 @@ fn cover_ext_from_url(url: &str) -> &'static str {
     "webp" => "webp",
     _ => "jpg",
   }
+}
+
+fn selected_cover(source: SourceDto, edition: Option<String>) -> Result<(Option<String>, Option<String>), String> {
+  let main = source.cover_url.filter(|u| !u.trim().is_empty());
+  if let Some(url) = edition.filter(|u| !u.trim().is_empty() && main.as_ref() != Some(u)) {
+    return source.editions.into_iter().find(|e| e.url == url)
+      .map(|e| (Some(e.url), e.path))
+      .ok_or_else(|| "该版本封面已变动，请重新获取来源".to_string());
+  }
+  Ok((main, source.cover_path))
 }
 
 /// 将来源项目封面设为本书封面
@@ -2566,28 +2247,30 @@ pub async fn set_source_as_cover(
   edition_url: Option<String>,
 ) -> Result<CoverUpdateDto, String> {
   // 定位来源行（短暂持锁）
-  let cover_url = {
+  let (url, cached) = {
     let conn = state.lock().map_err(|e| e.to_string())?;
     let rows = db::list_sources(&conn, book_id).map_err(|e| e.to_string())?;
-    rows
-      .iter()
+    let source = rows.into_iter()
       .find(|s| s.kind == kind && s.ref_key == ref_key)
-      .and_then(|s| s.cover_url.clone())
-      .ok_or_else(|| "来源项目不存在".to_string())?
+      .ok_or_else(|| "来源项目不存在".to_string())?;
+    selected_cover(source_row_to_dto(source), edition_url)?
   };
-  let url = edition_url
-    .filter(|u| !u.trim().is_empty())
-    .unwrap_or(cover_url);
-  if url.trim().is_empty() {
-    return Err("该项目没有可用封面链接".into());
+  if let Some(url) = url {
+    match ingestion::fetch_remote_image(&url).await {
+      Ok(bytes) => return store_cover(state, book_id, bytes, cover_ext_from_url(&url)).await,
+      Err(e) => {
+        warn!("来源封面下载失败: {e}");
+        if cached.is_none() {
+          return Err(e.to_string());
+        }
+      }
+    }
   }
-
-  let bytes = ingestion::fetch_remote_image(&url)
-    .await
-    .map_err(|e| e.to_string())?;
-  let ext = cover_ext_from_url(&url);
-  store_cover(state, book_id, bytes, ext).await
+  let path = cached.ok_or_else(|| "该项目没有可用封面".to_string())?;
+  let ext = cover_ext_from_url(&path);
+  store_cover(state, book_id, read_cached_cover(path).await?, ext).await
 }
+
 /// 将来源项目简介设为本书简介（悬停可预览该项目简介）
 #[tauri::command]
 pub async fn set_source_as_description(
@@ -2608,9 +2291,10 @@ pub async fn set_source_as_description(
   };
   {
     let conn = state.lock().map_err(|e| e.to_string())?;
-    db::set_book_description(&conn, book_id, Some(&summary)).map_err(|e| e.to_string())?;
+    ingestion::edit_book(&conn, &AppConfig::load(), book_id, |b| {
+      b.description = Some(summary.clone());
+    }).map_err(|e| e.to_string())?;
   }
-  sync_epub_description(&state, book_id, Some(&summary)).await;
   Ok(summary)
 }
 
@@ -2654,9 +2338,10 @@ pub async fn merge_source_descriptions(
   }
   {
     let conn = state.lock().map_err(|e| e.to_string())?;
-    db::set_book_description(&conn, book_id, Some(&fusion.text)).map_err(|e| e.to_string())?;
+    ingestion::edit_book(&conn, &AppConfig::load(), book_id, |b| {
+      b.description = Some(fusion.text.clone());
+    }).map_err(|e| e.to_string())?;
   }
-  sync_epub_description(&state, book_id, Some(&fusion.text)).await;
   Ok(DescriptionDto {
     description: fusion.text,
     model: fusion.llm.map(|(m, _)| m),
@@ -4025,7 +3710,7 @@ async fn run_cover_recovery(
 
   let cfg = AppConfig::load();
   let covers_dir = cfg.covers_dir().map_err(|e| format!("封面缓存目录不可用: {e}"))?;
-  let client = ingestion::gui_http_client();
+  let client = ingestion::gui_http_client().ok();
 
   // 阶段二 + 三：逐本恢复（网络/文件 IO 不持锁；落库短暂持锁）
   for (i, m) in missing.iter().enumerate() {
@@ -4035,7 +3720,7 @@ async fn run_cover_recovery(
       total: missing.len() as i64,
       message: format!("恢复封面 {}/{}：{}", i + 1, missing.len(), m.title),
     });
-    match ingestion::try_recover_cover(m, &client).await {
+    match ingestion::try_recover_cover(m, client.as_ref()).await {
       Some((bytes, ext)) => {
         // 落盘（内容去重）+ 落库（新封面登记引用、旧路径释放）
         let dest = ingestion::save_cover_dedup(&covers_dir, &bytes, &ext)
@@ -4089,15 +3774,16 @@ struct SeriesCopy {
   file: String,
   name: String,
   order: Option<i64>,
+  original: Option<String>,
 }
 
 fn series_copies(conn: &rusqlite::Connection, library: &str) -> rusqlite::Result<Vec<SeriesCopy>> {
   let mut stmt = conn.prepare(
-    "SELECT title, library_file, series_name, series_order FROM books
+    "SELECT title, library_file, series_name, series_order, file_path FROM books
      WHERE library_id = ?1 AND TRIM(series_name) <> '' AND library_file <> '' ORDER BY id",
   )?;
   let rows = stmt.query_map([library], |row| Ok(SeriesCopy {
-    title: row.get(0)?, file: row.get(1)?, name: row.get(2)?, order: row.get(3)?,
+    title: row.get(0)?, file: row.get(1)?, name: row.get(2)?, order: row.get(3)?, original: row.get(4)?,
   }))?;
   rows.collect()
 }
@@ -4105,6 +3791,15 @@ fn series_copies(conn: &rusqlite::Connection, library: &str) -> rusqlite::Result
 fn repair_series_copies(root: &Path, books: Vec<SeriesCopy>) -> SeriesRepairReport {
   let mut report = SeriesRepairReport { scanned: books.len(), ..Default::default() };
   for book in books {
+    if book.original.as_deref().filter(|s| !s.is_empty()).and_then(|p| dunce::canonicalize(p).ok())
+      .is_some_and(|original| dunce::canonicalize(root.join(&book.file)).is_ok_and(|copy| copy == original))
+    {
+      let message = format!("《{}》书库副本与原始文件重合，已跳过系列修复", book.title);
+      warn!("{message}");
+      report.failed += 1;
+      report.first_error.get_or_insert(message);
+      continue;
+    }
     match ingestion::repair_library_series(root, &book.file, &book.name, book.order) {
       Ok(true) => report.repaired += 1,
       Ok(false) => {}
@@ -4290,6 +3985,22 @@ mod tests {
   use super::*;
 
   #[test]
+  fn a_book_without_a_primary_cover_can_use_its_edition() {
+    let conn = db::open_db(":memory:").unwrap();
+    let id = db::insert_book(&conn, "书籍", "作者", "推理小说", "", "[]").unwrap();
+    let item = ingestion::PendingSource {
+      ref_key: "test".into(),
+      editions_json: Some(r#"[{"label":"版本一","url":"https://example.com/1.jpg","path":"local.jpg"}]"#.into()),
+      ..Default::default()
+    };
+    ingestion::persist_sources(&conn, id, &[item], &[]).unwrap();
+    let source = || source_row_to_dto(db::list_sources(&conn, id).unwrap().remove(0));
+    let cover = selected_cover(source(), Some("https://example.com/1.jpg".into())).unwrap();
+    assert_eq!(cover.1.as_deref(), Some("local.jpg"));
+    assert!(selected_cover(source(), Some("https://example.com/2.jpg".into())).is_err());
+  }
+
+  #[test]
   fn only_one_sync_can_run_until_cancellation_finishes() {
     let registry = SyncTaskRegistry::default();
     let first = registry.start(Some("shelf".into())).unwrap();
@@ -4347,6 +4058,17 @@ mod tests {
     assert_eq!(books[0].file, "here.epub");
     assert_eq!(books[0].order, None);
     assert_eq!(books[0].name, "系列甲");
+    let temp = std::env::temp_dir();
+    let mut copies = books;
+    copies[0].file = format!("mna-series-original-{}.epub", std::process::id());
+    let original = temp.join(&copies[0].file);
+    drop(std::fs::File::create_new(&original).unwrap());
+    std::fs::write(&original, b"original").unwrap();
+    copies[0].original = Some(original.to_string_lossy().into_owned());
+    let report = repair_series_copies(&temp, copies);
+    assert!(report.first_error.unwrap().contains("原始文件重合"));
+    assert_eq!(std::fs::read(&original).unwrap(), b"original");
+    std::fs::remove_file(original).unwrap();
   }
 
   #[test]

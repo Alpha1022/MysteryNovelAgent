@@ -1100,6 +1100,9 @@ function WebDavPanel({
 
           <div className="dav-overwrite-hint">
             推送会用本机书库覆盖云端，拉取会用云端书库覆盖本机。目标端多出的书籍和书评会被删除。
+            {/^https?:\/\/dav\.jianguoyun\.com(?:[:/]|$)/i.test(wd.url.trim()) && (
+              <div>坚果云每次最多列出 750 项。大书库会自动分目录，请先更新所有同步设备。若遇到请求限流，稍后可继续同步。</div>
+            )}
           </div>
           <div className="webdav-actions">
             <button
@@ -1555,7 +1558,7 @@ function LibraryCard({
       </div>
 
       <label className="modal-label">
-        固定标签（导入时自动添加）
+        固定标签（导入时自动添加，始终包含「推理小说」）
         <input
           placeholder="多个标签用逗号分隔"
           value={draft.default_tags.join(", ")}

@@ -180,7 +180,7 @@ export default function BookDetailPage() {
     setMetaBusy(true);
     setMetaError(null);
     try {
-      await updateBookMeta(
+      const warning = await updateBookMeta(
         book.id,
         p.title,
         p.author,
@@ -189,15 +189,8 @@ export default function BookDetailPage() {
         p.seriesName,
         p.seriesOrder,
       );
-      setBook({
-        ...book,
-        title: p.title.trim(),
-        author: p.author,
-        tags: p.tags,
-        description: p.description,
-        series_name: p.seriesName,
-        series_order: p.seriesOrder,
-      });
+      setActionError(warning);
+      setRefresh((n) => n + 1);
       setEditing(false);
     } catch (e) {
       setMetaError(String(e));
@@ -337,6 +330,7 @@ export default function BookDetailPage() {
         <SourcesModal
           bookId={book.id}
           bookTitle={book.title}
+          bookAuthor={book.author}
           onClose={(changed) => {
             setSourcesOpen(false);
             if (changed) setRefresh((k) => k + 1);

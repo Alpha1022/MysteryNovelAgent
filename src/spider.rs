@@ -615,8 +615,11 @@ pub fn parse_douban_comments(html: &str) -> Vec<Comment> {
 
   // 对应豆瓣短评页: <li class="comment-item">
   // 兜底选择器: li.comment-item, li[data-cid]
-  let sel =
-    Selector::parse("li.comment-item").unwrap_or_else(|_| Selector::parse("li[data-cid]").unwrap());
+  // 使用并集同时匹配新旧页面结构。仅在选择器语法错误时回退会漏掉旧版短评。
+  let Ok(sel) = Selector::parse("li.comment-item, li[data-cid]") else {
+    tracing::warn!("豆瓣短评选择器解析失败");
+    return Vec::new();
+  };
 
   document
     .select(&sel)
@@ -722,7 +725,8 @@ pub fn filter_comments(raw: Vec<Comment>) -> Vec<Comment> {
 
 /// 将豆瓣书籍 URL 拼接为短评页 URL
 pub fn douban_comments_url(book_url: &str) -> String {
-  let base = book_url.trim_end_matches('/');
+  let clean = book_url.split(['?', '#']).next().unwrap_or(book_url).trim_end_matches('/');
+  let base = clean.strip_suffix("/comments").unwrap_or(clean);
   format!("{base}/comments/")
 }
 
@@ -904,8 +908,7 @@ pub async fn fetch_clasp_reviews(
     .or_else(|| value.get("data"))
     .and_then(|v| v.as_array())
     .or_else(|| value.as_array())
-    .cloned()
-    .unwrap_or_default();
+    .ok_or_else(|| anyhow::anyhow!("claspclub 评论响应缺少评论列表"))?;
 
   let get_str = |item: &serde_json::Value, keys: &[&str]| -> Option<String> {
     keys.iter().find_map(|k| {
@@ -942,6 +945,16 @@ pub async fn fetch_clasp_reviews(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn legacy_comments_and_links_with_queries() {
+    let parsed = parse_douban_comments(r#"<li data-cid="1"><p class="comment-content">旧版评论</p></li>
+      <li data-cid="2" class="comment-item"><span class="short">新版评论</span></li>"#);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].content, "旧版评论");
+    assert_eq!(douban_comments_url("https://book.douban.com/subject/78/comments/?from=share"),
+      "https://book.douban.com/subject/78/comments/");
+  }
 
   #[test]
   fn clasp_multiple_authors_and_legacy_fallback() {

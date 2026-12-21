@@ -4,6 +4,7 @@ import { readImageFile, saveDroppedFile, translateText, uploadCover } from "../a
 import type { BookDetail } from "../types";
 import CoverImage from "./CoverImage";
 import CoverCrop from "./CoverCrop";
+import SeriesFields from "./SeriesFields";
 
 export interface MetaEditParams {
   title: string;
@@ -202,28 +203,13 @@ export default function EditMetaModal({
               />
             </label>
 
-            <div className="series-row">
-              <label className="modal-label">
-                系列
-                <input
-                  value={seriesName}
-                  placeholder="无系列"
-                  onChange={(e) => setSeriesName(e.target.value)}
-                  disabled={busy}
-                />
-              </label>
-              <label className="modal-label">
-                卷号
-                <input
-                  type="number"
-                  value={seriesOrder}
-                  min={1}
-                  placeholder="可留空"
-                  onChange={(e) => setSeriesOrder(e.target.value)}
-                  disabled={busy || !seriesName.trim()}
-                />
-              </label>
-            </div>
+            <SeriesFields
+              name={seriesName}
+              order={seriesOrder}
+              disabled={busy}
+              setName={setSeriesName}
+              setOrder={setSeriesOrder}
+            />
 
             <div className="modal-label">
               <div className="label-row">

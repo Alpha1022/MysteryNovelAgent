@@ -118,7 +118,7 @@ mod tests {
     let bytes = manifest.encode().unwrap();
     let parsed = HashManifest::decode(&bytes).unwrap();
     assert_eq!(parsed.0.len(), 1);
-    let mut info = RemoteFile { size: Some(50), etag: Some("v1".into()) };
+    let mut info = RemoteFile { size: Some(50), etag: Some("v1".into()), ..Default::default() };
     assert_eq!(parsed.lookup("x.epub", &info), Some(hash));
     assert_eq!(parsed.lookup("covers/x.epub", &info), None);
     info.size = Some(51);

@@ -72,7 +72,7 @@ pub fn extract_content(path: &Path) -> anyhow::Result<ReaderContent> {
     };
     let title = crate::utils::html_title(&raw)
       .unwrap_or_else(|| format!("第 {} 节", chapters.len() + 1));
-    let html = sanitize_and_inline(&raw, &base_dir, &images);
+    let html = sanitize_and_inline(&raw, &base_dir, &images)?;
     chapters.push(ReaderChapter { title, html });
   }
 
@@ -87,23 +87,21 @@ fn sanitize_and_inline(
   html: &str,
   base_dir: &str,
   images: &HashMap<String, (String, Vec<u8>)>,
-) -> String {
+) -> Result<String, regex::Error> {
   // 剥离脚本与内嵌框架（自闭合与成对标签）
   let re_strip = regex::Regex::new(
     r"(?is)<script\b[^>]*>.*?</script\s*>|<script\b[^>]*/?>|<iframe\b[^>]*>.*?</iframe\s*>|<iframe\b[^>]*/?>",
-  )
-  .expect("固定正则");
+  )?;
   let html = re_strip.replace_all(html, "");
 
   // 剥离事件属性（onclick 等）
-  let re_on = regex::Regex::new(r#"(?is)\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)"#)
-    .expect("固定正则");
+  let re_on = regex::Regex::new(r#"(?is)\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)"#)?;
   let html = re_on.replace_all(&html, "");
 
   // src / xlink:href 引用 → data URI（data:/http: 直接跳过，非资源属性不影响）
   let re_attr =
-    regex::Regex::new(r#"(?i)(\b(?:src|xlink:href)\s*=\s*")([^"]+)(")"#).expect("固定正则");
-  re_attr
+    regex::Regex::new(r#"(?i)(\b(?:src|xlink:href)\s*=\s*")([^"]+)(")"#)?;
+  Ok(re_attr
     .replace_all(&html, |caps: &regex::Captures| {
       let url = caps.get(2).map(|m| m.as_str()).unwrap_or("");
       if url.starts_with("data:") || url.contains("://") {
@@ -123,7 +121,7 @@ fn sanitize_and_inline(
         None => caps[0].to_string(),
       }
     })
-    .into_owned()
+    .into_owned())
 }
 
 /// 解析章节内相对引用 → EPUB 根路径（/根相对形式，与 manifest href 一致）
@@ -204,7 +202,7 @@ mod tests {
       <body onload="evil()" onclick='x()'>
       <img src="pic.jpg"/><img src="../missing.png"/><iframe src="x"></iframe>
       </body></html>"#;
-    let out = sanitize_and_inline(html, "/OEBPS/", &images);
+    let out = sanitize_and_inline(html, "/OEBPS/", &images).unwrap();
     assert!(!out.contains("script"), "script 应被剥离: {out}");
     assert!(!out.contains("onload"), "事件属性应被剥离");
     assert!(!out.contains("iframe"));

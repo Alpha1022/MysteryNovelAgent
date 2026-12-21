@@ -648,7 +648,7 @@ export default function Chatbot() {
           onSave={(params) => {
             void (async () => {
               try {
-                await updateBookMeta(
+                const warning = await updateBookMeta(
                   metaEditBook.id,
                   params.title,
                   params.author,
@@ -657,7 +657,7 @@ export default function Chatbot() {
                   params.seriesName,
                   params.seriesOrder,
                 );
-                setNotice(`《${params.title}》元数据已更新`);
+                setNotice(warning ?? `《${params.title}》元数据已更新`);
                 setMetaEditBook(null);
                 notifyLibraryRefresh();
               } catch (e) {

@@ -11,6 +11,10 @@ use crate::db;
 use crate::spider::{self, ClaspBookMeta, ClaspBookSuggestion};
 use crate::utils;
 
+mod manifest;
+use manifest::{fix_opf, opf_needs_fix};
+mod edit;
+pub use edit::{edit_book, library_copy, sync_book_copy};
 mod series;
 pub use series::repair_library_series;
 use series::set_epub_series;
@@ -123,81 +127,6 @@ struct Selected {
 //  公共入口
 // ------------------------------------------------------------------ //
 
-/// 检测 OPF manifest 是否需要修复（重复 href 或引用不存在文件的 href）
-fn opf_needs_fix(content: &str, valid_paths: &std::collections::HashSet<String>, opf_dir: &str) -> bool {
-  let item_re = regex::Regex::new(r"<item\b[^>]*>").unwrap();
-  let href_re = regex::Regex::new(r#"href\s*=\s*"([^"]*)""#).unwrap();
-  let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-  for caps in item_re.captures_iter(content) {
-    let tag = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-    if let Some(h) = href_re.captures(tag).and_then(|c| c.get(1)) {
-      let href = h.as_str().trim().to_lowercase();
-      if !seen.insert(href.clone()) {
-        return true; // 重复 href
-      }
-      let resolved = resolve_href(opf_dir, href.trim());
-      if !valid_paths.contains(&resolved) {
-        return true; // 引用不存在文件
-      }
-    }
-  }
-  false
-}
-
-/// 修复 OPF：去除 manifest 中重复 href 的 item、移除引用不存在文件的 item
-/// 及对应的 spine itemref（部分制作工具会产生这些错误）
-fn fix_opf(content: &str, valid_paths: &std::collections::HashSet<String>, opf_dir: &str) -> String {
-  let item_re = regex::Regex::new(r"<item\b[^>]*/?>").unwrap();
-  let href_re = regex::Regex::new(r#"href\s*=\s*"([^"]*)""#).unwrap();
-  let id_re = regex::Regex::new(r#"id\s*=\s*"([^"]*)""#).unwrap();
-
-  let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-  let mut broken_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-  // 第一步：处理 manifest items（去重 + 移除引用不存在文件的 item）
-  let mut content = item_re
-    .replace_all(content, |caps: &regex::Captures| {
-      let tag = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-      let Some(href_m) = href_re.captures(tag) else {
-        return tag.to_string();
-      };
-      let href = href_m.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-      let href_lower = href.to_lowercase();
-      // 去重
-      if !seen.insert(href_lower.clone()) {
-        return String::new();
-      }
-      // 解析 href → 归一化路径，检查是否在有效文件集中
-      let resolved = resolve_href(opf_dir, href);
-      if !valid_paths.contains(&resolved) {
-        if let Some(id_m) = id_re.captures(tag) {
-          broken_ids.insert(id_m.get(1).map(|m| m.as_str().to_string()).unwrap_or_default());
-        }
-        return String::new();
-      }
-      tag.to_string()
-    })
-    .into_owned();
-
-  // 第二步：移除 spine 中引用已删除 item 的 itemref
-  if !broken_ids.is_empty() {
-    let itemref_re = regex::Regex::new(r#"<itemref\b[^>]*/?>"#).unwrap();
-    let idref_re = regex::Regex::new(r#"idref\s*=\s*"([^"]*)""#).unwrap();
-    content = itemref_re
-      .replace_all(&content, |caps: &regex::Captures| {
-        let tag = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-        if let Some(id) = idref_re.captures(tag).and_then(|c| c.get(1)) {
-          if broken_ids.contains(id.as_str()) {
-            return String::new();
-          }
-        }
-        tag.to_string()
-      })
-      .into_owned();
-  }
-  content
-}
-
 /// 解析 OPF 内相对 href 到 zip 内路径
 fn resolve_href(opf_dir: &str, href: &str) -> String {
   let combined = if href.starts_with('/') {
@@ -259,10 +188,10 @@ pub fn sanitize_epub_if_needed(path: &Path) -> Result<Option<PathBuf>, Ingestion
       if !needs_fix {
         return Ok(None);
       }
-      let tmp = temp_sanitize_path();
+      let tmp = temp_sanitize_path()?;
       rebuild_from_archive(&mut arch, &tmp)?;
       info!("EPUB OPF 存在问题，已重建: {}", tmp.display());
-      Ok(Some(tmp))
+      Ok(Some(tmp.keep().map_err(|e| e.error)?))
     }
     Err(e) => {
       let msg = e.to_string();
@@ -280,12 +209,10 @@ pub fn sanitize_epub_if_needed(path: &Path) -> Result<Option<PathBuf>, Ingestion
   }
 }
 
-fn temp_sanitize_path() -> PathBuf {
-  crate::config::temp_dir().join(format!(
-    "mna-sanitize-{}-{}.epub",
-    std::process::id(),
-    unix_secs()
-  ))
+fn temp_sanitize_path() -> std::io::Result<tempfile::TempPath> {
+  // 批量处理时同一秒内可能修复多本。失败自动回收，只把完整副本交给后续导入。
+  Ok(tempfile::Builder::new().prefix("mna-sanitize-").suffix(".epub")
+    .tempfile_in(crate::config::temp_dir())?.into_temp_path())
 }
 
 /// 从已打开的 ZipArchive 重建 EPUB：跳过目录条目、修复 OPF（去重 + 移除无效引用）、验证结果
@@ -311,32 +238,29 @@ fn rebuild_from_archive(
     ))
   })?;
   let mut out = zip::ZipWriter::new(out_file);
+  out.set_raw_comment(arch.comment().into())
+    .map_err(|e| IngestionError::EpubError(format!("复制 ZIP 注释失败: {e}")))?;
   for i in 0..arch.len() {
     let mut entry = arch.by_index(i).map_err(|e| IngestionError::EpubError(format!("EPUB 解析失败: {e}")))?;
     let name = entry.name().to_string();
     if name.is_empty() || entry.is_dir() {
       continue;
     }
-    let mut bytes = Vec::new();
-    entry
-      .read_to_end(&mut bytes)
-      .map_err(|e| IngestionError::EpubError(format!("读取条目 {name} 失败: {e}")))?;
-    if name.to_lowercase().ends_with(".opf") {
-      let content = String::from_utf8_lossy(&bytes).into_owned();
-      let opf_dir = match name.rfind('/') {
-        Some(pos) => &name[..=pos],
-        None => "",
-      };
-      bytes = fix_opf(&content, &valid_paths, opf_dir).into_bytes();
+    // 只改 OPF。避免整本重新解压、压缩，其他条目的时间戳和压缩数据原样保留。
+    if !name.to_ascii_lowercase().ends_with(".opf") {
+      out.raw_copy_file(entry)
+        .map_err(|e| IngestionError::EpubError(format!("复制条目 {name} 失败: {e}")))?;
+      continue;
     }
-    let options = zip::write::SimpleFileOptions::default()
-      .compression_method(entry.compression());
+    let mut content = String::new();
+    entry.read_to_string(&mut content)
+      .map_err(|e| IngestionError::EpubError(format!("读取条目 {name} 失败: {e}")))?;
+    let opf_dir = name.rfind('/').map_or("", |pos| &name[..=pos]);
+    let fixed = fix_opf(&content, &valid_paths, opf_dir);
     out
-      .start_file(name, options)
+      .start_file(name, entry.options())
       .map_err(|e| IngestionError::EpubError(format!("重建 zip 失败: {e}")))?;
-    out
-      .write_all(&bytes)
-      .map_err(|e| IngestionError::EpubError(format!("写入条目失败: {e}")))?;
+    out.write_all(fixed.as_bytes())?;
   }
   out
     .finish()
@@ -359,16 +283,11 @@ fn rebuild_via_central_directory(path: &Path) -> Result<PathBuf, IngestionError>
   let len = raw.len();
 
   // 定位 EOCD（从尾部向前扫描）
-  let mut eocd = None;
-  let scan_from = len.saturating_sub(66_000);
-  let mut p = len.saturating_sub(22);
-  while p >= scan_from {
-    if u32_at(&raw, p) == 0x0605_4b50 {
-      eocd = Some(p);
-      break;
-    }
-    p -= 1;
-  }
+  let eocd = len.checked_sub(22).and_then(|last| {
+    (len.saturating_sub(66_000)..=last).rev().find(|&p| {
+      u32_at(&raw, p) == 0x0605_4b50 && u16_at(&raw, p + 20) as usize == len - p - 22
+    })
+  });
   let Some(eocd) = eocd else {
     return Err(IngestionError::EpubError("EPUB 解析失败: 未找到 zip 中央目录".into()));
   };
@@ -386,7 +305,7 @@ fn rebuild_via_central_directory(path: &Path) -> Result<PathBuf, IngestionError>
   let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
   let mut p = cd_ofs;
   for _ in 0..count {
-    if p + 46 > len || u32_at(&raw, p) != 0x0201_4b50 {
+    if p.saturating_add(46) > len || u32_at(&raw, p) != 0x0201_4b50 {
       return Err(IngestionError::EpubError("EPUB 解析失败: 中央目录损坏".into()));
     }
     let method = u16_at(&raw, p + 10);
@@ -395,7 +314,7 @@ fn rebuild_via_central_directory(path: &Path) -> Result<PathBuf, IngestionError>
     let elen = u16_at(&raw, p + 30) as usize;
     let clen = u16_at(&raw, p + 32) as usize;
     let lho = u32_at(&raw, p + 42) as u64;
-    if p + 46 + nlen > len {
+    if p.saturating_add(46 + nlen + elen + clen) > len {
       return Err(IngestionError::EpubError("EPUB 解析失败: 中央目录越界".into()));
     }
     let name = String::from_utf8_lossy(&raw[p + 46..p + 46 + nlen]).into_owned();
@@ -414,7 +333,7 @@ fn rebuild_via_central_directory(path: &Path) -> Result<PathBuf, IngestionError>
     entries.iter().map(|e| e.name.clone()).collect();
 
   // 重建
-  let tmp = temp_sanitize_path();
+  let tmp = temp_sanitize_path()?;
   let out_file = std::fs::File::create(&tmp).map_err(|e| {
     IngestionError::IoError(std::io::Error::new(
       e.kind(),
@@ -430,13 +349,13 @@ fn rebuild_via_central_directory(path: &Path) -> Result<PathBuf, IngestionError>
       )));
     }
     let lho = e.lho as usize;
-    if lho + 30 > len || u32_at(&raw, lho) != 0x0403_4b50 {
+    if lho.saturating_add(30) > len || u32_at(&raw, lho) != 0x0403_4b50 {
       return Err(IngestionError::EpubError("EPUB 解析失败: 本地文件头损坏".into()));
     }
     let nlen = u16_at(&raw, lho + 26) as usize;
     let elen = u16_at(&raw, lho + 28) as usize;
-    let data_start = lho + 30 + nlen + elen;
-    if data_start + e.csize as usize > len {
+    let data_start = lho.saturating_add(30 + nlen + elen);
+    if data_start.saturating_add(e.csize as usize) > len {
       return Err(IngestionError::EpubError("EPUB 解析失败: 条目数据越界".into()));
     }
     let comp = &raw[data_start..data_start + e.csize as usize];
@@ -480,7 +399,7 @@ fn rebuild_via_central_directory(path: &Path) -> Result<PathBuf, IngestionError>
 
   rbook::Epub::open(tmp.to_string_lossy().as_ref())
     .map_err(|err| IngestionError::EpubError(format!("EPUB 修复后仍无法解析: {err}")))?;
-  Ok(tmp)
+  Ok(tmp.keep().map_err(|e| e.error)?)
 }
 
 fn u32_at(raw: &[u8], pos: usize) -> u32 {
@@ -537,7 +456,6 @@ pub async fn ingest_book(
     .unwrap_or_else(|_| crate::config::temp_dir());
   let mut clasp_summaries: Vec<String> = Vec::new();
   let mut cover_urls: Vec<String> = Vec::new();
-  let mut series_pairs: Vec<(String, Option<i64>)> = Vec::new();
   let mut clasp_sources: Vec<PendingSource> = Vec::new();
 
   // 阶段三：逐 clasp 条目预爬（详情 + 主封面 + 版本封面 + 评论 + 系列 + 豆瓣链接）
@@ -551,9 +469,6 @@ pub async fn ingest_book(
         cover_urls.push(c.to_string());
       }
     }
-    if let Some(s) = ps.series.clone() {
-      series_pairs.push(s);
-    }
     if let Some(u) = ps.douban_url.clone() {
       if !meta.douban_urls.contains(&u) {
         meta.douban_urls.push(u);
@@ -563,7 +478,7 @@ pub async fn ingest_book(
   }
 
   // 系列继承规则：所有条目系列信息一致才沿用（上下册同属一部作品的情况）
-  if let Some((name, order)) = inherit_series(&series_pairs) {
+  if let Some((name, order)) = source_series(&clasp_sources) {
     meta.series_name = Some(name);
     meta.series_order = order;
   }
@@ -689,25 +604,17 @@ pub async fn ingest_book(
   let series_tuple = meta
     .series_name
     .as_ref()
-    .map(|n| (n.as_str(), meta.series_order.unwrap_or(1)));
+    .map(|n| (n.as_str(), meta.series_order));
   let cfg = crate::config::AppConfig::load();
   let lib = cfg.require_library_path().map_err(|e| {
     IngestionError::Other(format!(
       "{e}（写入元数据需要书库，请先运行 library config set <PATH>）"
     ))
   })?;
-  let library_file = crate::library::copy_into_library(
-    &lib,
-    &effective,
-    &meta.author,
-    &meta.title,
-    series_tuple,
-  )
-  .map_err(|e| IngestionError::Other(format!("复制入书库失败: {e}")))?;
-  let library_abs = lib.join(&library_file);
-
-  // 阶段八：将元数据写入书库副本（不修改原文件，无需备份）
-  write_epub(&library_abs, &meta, &description, cover_path.as_deref())?;
+  let library_file = crate::library::copy_with_metadata(
+    &lib, &effective, &meta.author, &meta.title, series_tuple,
+    |copy| Ok(write_epub(copy, &meta, &description, cover_path.as_deref())?),
+  ).map_err(|e| IngestionError::Other(format!("复制入书库失败: {e}")))?;
 
   // 阶段九：入库（books + 增强元数据）
   let clasp_ids_json = serde_json::to_string(&meta.clasp_ids).unwrap_or_default();
@@ -1257,6 +1164,11 @@ pub fn write_epub_metadata(
   series: Option<(&str, Option<i64>)>,
   cover: Option<&Path>,
 ) -> Result<(), String> {
+  let before = path.symlink_metadata().map_err(|e| e.to_string())?;
+  if !before.is_file() {
+    return Err("仅支持写入书库普通文件".into());
+  }
+  let modified = before.modified().map_err(|e| e.to_string())?;
   let mut epub =
     rbook::Epub::open(path.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
 
@@ -1294,7 +1206,18 @@ pub fn write_epub_metadata(
     .to_vec()
     .map_err(|e| e.to_string())?;
 
-  std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
+  // 在同一文件系统完整写入并验证后再替换，磁盘写满也不会截断旧副本。
+  drop(epub);
+  let dir = path.parent().ok_or_else(|| "书库副本路径无效".to_string())?;
+  let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+  std::io::Write::write_all(&mut tmp, &bytes).map_err(|e| e.to_string())?;
+  tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+  rbook::Epub::open(tmp.path()).map_err(|e| format!("EPUB 写入校验失败: {e}"))?;
+  let now = path.symlink_metadata().map_err(|e| e.to_string())?;
+  if !now.is_file() || now.len() != before.len() || now.modified().ok() != Some(modified) {
+    return Err("写入期间书库文件已变化，已停止替换".into());
+  }
+  tmp.persist(path).map_err(|e| e.to_string())?;
   Ok(())
 }
 
@@ -1346,6 +1269,9 @@ async fn fetch_douban(
   }
   let html = resp.text().await?;
   let raw = spider::parse_douban_comments(&html);
+  if raw.is_empty() && spider::parse_douban_discussions(&html, false).is_err() {
+    return Err(IngestionError::ParseError("无法识别豆瓣短评页，可能遇到访问限制".into()));
+  }
   Ok(spider::filter_comments(raw))
 }
 
@@ -1478,11 +1404,15 @@ pub async fn analyze_epub(path: &Path) -> Result<EpubAnalysis, IngestionError> {
 
   // 并发执行：本地封面探测（阻塞任务）与网络搜索同时进行，互不等待
   let cover_path = effective.clone();
-  let client = gui_http_client();
   let cover_fut = tokio::task::spawn_blocking(move || {
     extract_epub_cover_bytes(&cover_path).is_some()
   });
-  let search_fut = search_candidates(&client, &candidates);
+  let search_fut = async {
+    match gui_http_client() {
+      Ok(client) => search_candidates(&client, &candidates).await,
+      Err(_) => (Vec::new(), 0),
+    }
+  };
   let (cover_res, search_res) = tokio::join!(cover_fut, search_fut);
   let has_epub_cover = cover_res.unwrap_or(false);
   let (items, total) = search_res;
@@ -1506,7 +1436,8 @@ pub async fn analyze_epub(path: &Path) -> Result<EpubAnalysis, IngestionError> {
     Some(s) if !s.author_name.trim().is_empty() => s.author_name.trim().to_string(),
     _ => raw_author.clone().unwrap_or_default(),
   };
-  let is_chinese = utils::count_han(&title) > 0;
+  // 本地标题和候选标题任一缺少汉字，都要展示确认界面。
+  let is_chinese = is_chinese && utils::count_han(&title) > 0;
 
   Ok(EpubAnalysis {
     title,
@@ -1516,7 +1447,7 @@ pub async fn analyze_epub(path: &Path) -> Result<EpubAnalysis, IngestionError> {
     effective_path: (effective != path).then_some(effective.clone()),
     has_epub_cover,
     suggestion,
-    search_results: if total > 0 { total as usize } else { items.len() },
+    search_results: (total.max(0) as usize).max(items.len()),
   })
 }
 
@@ -1566,8 +1497,7 @@ async fn search_one(
   }
 }
 
-/// 静默匹配规则：唯一结果直接采用；多条时采用与书名精确一致（繁简/大小写归一后）
-/// 的条目；仍歧义则返回 None（降级为本地元数据，宁缺毋滥）
+/// 选取预览候选。多个结果时可预填同名条目，GUI 仍要显示选择界面。
 fn pick_silent_match(
   items: &[ClaspBookSuggestion],
   title: &str,
@@ -1588,17 +1518,22 @@ fn pick_silent_match(
 }
 
 /// GUI 专用 HTTP 客户端（详情/搜索 15s 超时 + 浏览器 UA）
-pub fn gui_http_client() -> reqwest::Client {
+pub fn gui_http_client() -> Result<reqwest::Client, IngestionError> {
   crate::config::AppConfig::load().http_client_builder()
     .timeout(std::time::Duration::from_secs(15))
     .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
     .build()
-    .expect("构建 HTTP 客户端失败") // 常量配置，构建失败只可能是 TLS 后端缺失
+    .map_err(|e| {
+      warn!("无法初始化网络客户端，将跳过在线操作: {e}");
+      IngestionError::from(e)
+    })
 }
 
 /// prepare_import 的产出：完成全部网络/文件操作，待写入数据库
 #[derive(Debug, Clone)]
 pub struct PreparedImport {
+  /// 开始预处理时绑定目标书库，防止网络等待期间用户切换书库。
+  pub library_id: Option<String>,
   /// 处理用 EPUB 路径（zip 含重复条目时为重建的临时副本；finalize_import 的复制源）
   pub file_path: String,
   /// 原始导入路径（溯源记录，写入 books.file_path）
@@ -1632,7 +1567,7 @@ pub struct PreparedImport {
 ///
 /// 返回条目已统一为建议结构（含无剧透简介、推断的豆瓣链接）
 pub async fn search_clasp_page(keyword: &str, page: i64) -> Result<ClaspSearchPage, IngestionError> {
-  let client = gui_http_client();
+  let client = gui_http_client()?;
   search_clasp_page_with(&client, keyword, page).await
 }
 
@@ -1659,7 +1594,7 @@ async fn search_clasp_page_with(
 /// OSS 图床按 Referer 防盗链：claspclub 封面伪装站内请求，
 /// 豆瓣图床伪装书籍页请求（带随机 bid cookie）。
 pub async fn fetch_remote_image(url: &str) -> Result<Vec<u8>, IngestionError> {
-  let client = gui_http_client();
+  let client = gui_http_client()?;
   let mut req = client
     .get(url)
     .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
@@ -1729,26 +1664,91 @@ fn cover_content_key(bytes: &[u8]) -> String {
 
 /// 将封面字节写入缓存目录（内容去重：同内容图片复用已有文件，引用计数各自累加）
 pub fn save_cover_dedup(dir: &Path, bytes: &[u8], ext: &str) -> std::io::Result<PathBuf> {
+  use std::io::{Error, ErrorKind, Write};
+  if bytes.is_empty() || ext.is_empty() || !ext.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'+') {
+    return Err(Error::new(ErrorKind::InvalidInput, "封面为空或扩展名无效"));
+  }
   let key = cover_content_key(bytes);
   let dest = dir.join(format!("{key}.{ext}"));
-  if !dest.exists() {
-    std::fs::write(&dest, bytes)?;
+  if dest.is_symlink() {
+    return Err(Error::new(ErrorKind::InvalidInput, "封面缓存不能是符号链接"));
   }
+  // 空文件及中途截断的缓存不能当作恢复成功，避免每次启动都重复恢复。
+  if dest.try_exists()? && std::fs::read(&dest)? == bytes {
+    return Ok(dest);
+  }
+  let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+  staged.write_all(bytes)?;
+  staged.as_file().sync_all()?;
+  staged.persist(&dest).map_err(|e| e.error)?;
   Ok(dest)
 }
 
-/// 爬取一个 claspclub 来源项目：详情（标题/作者/简介）+ 主封面 +
-/// 全部版本封面（预爬本地）+ 短评 top5（尽力而为，失败仅告警）
+/// 导入时外部访问失败仍保留来源键，后续可在来源管理中重新获取。
 pub async fn crawl_clasp_source(client: &reqwest::Client, id: &str) -> PendingSource {
-  let mut ps = PendingSource::new(id);
-  let detail = match spider::fetch_book_detail(client, id).await {
-    Ok(d) => d,
-    Err(e) => {
-      warn!("claspclub 详情获取失败 [{id}]: {e}");
-      return ps;
-    }
-  };
+  crawl_for_import(client, "clasp", id).await
+}
 
+/// 爬取豆瓣来源，失败保留可重试的原链接。
+pub async fn crawl_douban_source(client: &reqwest::Client, url: &str) -> PendingSource {
+  crawl_for_import(client, "douban", url).await
+}
+
+async fn crawl_for_import(client: &reqwest::Client, kind: &str, key: &str) -> PendingSource {
+  match fetch_source_data(client, kind, key, true).await {
+    Ok((source, _)) => source,
+    Err(e) => {
+      warn!("来源详情获取失败 [{key}]: {e}");
+      PendingSource::new(key)
+    }
+  }
+}
+
+/// 明确区分详情失败、短评失败和正常无短评。只更新资料时不请求评论页。
+pub async fn fetch_source_data(
+  client: &reqwest::Client, kind: &str, key: &str, with_comments: bool,
+) -> anyhow::Result<(PendingSource, Option<String>)> {
+  let mut ps = match kind {
+    "clasp" => clasp_details(spider::fetch_book_detail(client, key).await?, key),
+    "douban" => {
+      let html = fetch_douban_page(client, key).await?;
+      let meta = spider::parse_douban_book_meta(&html);
+      anyhow::ensure!(meta.author.is_some() || meta.cover_url.is_some() || meta.summary.is_some(),
+        "无法识别豆瓣书籍页，可能需要登录或稍后重试");
+      PendingSource {
+        title: meta.title, author: meta.author, cover_url: meta.cover_url, summary: meta.summary,
+        ..PendingSource::new(key)
+      }
+    }
+    _ => anyhow::bail!("无效的来源类别"),
+  };
+  anyhow::ensure!(ps.title.is_some() || ps.author.is_some() || ps.summary.is_some()
+    || ps.cover_url.is_some() || ps.series.is_some(), "未获取到有效书籍信息");
+  if !with_comments {
+    return Ok((ps, None));
+  }
+  let result = if kind == "clasp" {
+    spider::fetch_clasp_reviews(client, key).await.map(spider::filter_comments)
+  } else {
+    fetch_douban(client, &spider::douban_comments_url(key)).await.map_err(anyhow::Error::from)
+  };
+  match result {
+    Ok(comments) => {
+      ps.comments = comments;
+      Ok((ps, None))
+    }
+    Err(e) => {
+      warn!("短评获取失败 [{key}]: {e}");
+      Ok((ps, Some(format!("短评获取失败，已保留原短评（{e}）"))))
+    }
+  }
+}
+
+fn clasp_details(detail: spider::ClaspBookDetail, id: &str) -> PendingSource {
+  let mut ps = PendingSource::new(id);
+  let tags: Vec<_> = detail.tags.iter().map(|t| t.name.trim().to_string())
+    .filter(|t| !t.is_empty()).collect();
+  ps.tags = (!tags.is_empty()).then_some(tags);
   ps.title = detail.title.clone().filter(|s| !s.trim().is_empty());
   let author = detail.author_name();
   ps.author = (!author.is_empty()).then_some(author);
@@ -1803,39 +1803,37 @@ pub async fn crawl_clasp_source(client: &reqwest::Client, id: &str) -> PendingSo
     }
   }
 
-  // 短评（接口未公开文档化，尽力而为）
-  match spider::fetch_clasp_reviews(client, id).await {
-    Ok(raw) => ps.comments = spider::filter_comments(raw),
-    Err(e) => warn!("claspclub 评论抓取失败 [{id}]: {e}"),
-  }
   ps
 }
 
-/// 爬取一个豆瓣来源项目：页面（标题/作者/封面链接/简介）+ 短评 top5
-pub async fn crawl_douban_source(client: &reqwest::Client, url: &str) -> PendingSource {
-  let mut ps = PendingSource::new(url);
-
-  // 页面 HTML 一次获取（meta + 简介 + 封面共用）
-  let html = match fetch_douban_page(client, url).await {
-    Ok(h) => h,
-    Err(e) => {
-      warn!("豆瓣页面获取失败 [{url}]: {e}");
-      return ps;
+/// 事务内替换单个来源。未获取有效短评时保留已有记录，始终跳过个人书评。
+pub fn save_source_refresh(
+  conn: &rusqlite::Connection, book_id: i64, kind: &str, ps: &PendingSource,
+) -> anyhow::Result<Vec<String>> {
+  let tx = conn.unchecked_transaction()?;
+  let old = db::list_sources(&tx, book_id)?.into_iter()
+    .find(|s| s.kind == kind && s.ref_key == ps.ref_key)
+    .ok_or_else(|| anyhow::anyhow!("来源已删除，未写入本次结果"))?;
+  let url = ps.cover_url.as_deref().filter(|s| !s.trim().is_empty());
+  let cached = ps.cover_path.as_ref().map(|p| p.to_string_lossy());
+  let cover = cached.as_deref().or_else(|| {
+    if url.is_none() || url == old.cover_url.as_deref() { old.cover_path.as_deref() } else { None }
+  });
+  let tags = ps.tags.as_ref().map(serde_json::to_string).transpose()?;
+  let orphaned = db::update_source_meta(
+    &tx, book_id, kind, &ps.ref_key, ps.title.as_deref(), ps.author.as_deref(), url, cover,
+    ps.summary.as_deref(), tags.as_deref(), ps.series.as_ref().map(|s| s.0.as_str()),
+    ps.series.as_ref().and_then(|s| s.1), ps.editions_json.as_deref().or(old.editions.as_deref()),
+  )?;
+  if !ps.comments.is_empty() {
+    db::delete_comments_for_source(&tx, book_id, &ps.ref_key)?;
+    let name = if kind == "clasp" { "claspclub" } else { "豆瓣" };
+    for c in &ps.comments {
+      db::insert_comment(&tx, book_id, c.rating, &c.content, c.usefulness, name, Some(&ps.ref_key))?;
     }
-  };
-  let meta = spider::parse_douban_book_meta(&html);
-  ps.title = meta.title;
-  ps.author = meta.author;
-  ps.cover_url = meta.cover_url.clone();
-  ps.summary = meta.summary;
-
-  // 短评（短评页单独请求）
-  let comments_url = spider::douban_comments_url(url);
-  match fetch_douban(client, &comments_url).await {
-    Ok(cs) => ps.comments = cs,
-    Err(e) => warn!("豆瓣短评抓取失败 [{url}]: {e}"),
   }
-  ps
+  tx.commit()?;
+  Ok(orphaned)
 }
 
 /// 获取豆瓣页面 HTML（伪装浏览器 UA + bid cookie）
@@ -1858,7 +1856,7 @@ async fn fetch_douban_page(client: &reqwest::Client, page_url: &str) -> anyhow::
 
 /// 抓取一组豆瓣链接的短评（已过滤；单条失败仅告警跳过）
 pub async fn fetch_comments_for_urls(urls: &[String]) -> Vec<spider::Comment> {
-  let client = gui_http_client();
+  let Ok(client) = gui_http_client() else { return Vec::new() };
   let mut out = Vec::new();
   for url in urls {
     let comments_url = spider::douban_comments_url(url);
@@ -1877,50 +1875,40 @@ pub fn persist_sources(
   clasp: &[PendingSource],
   douban: &[PendingSource],
 ) -> rusqlite::Result<()> {
-  for (i, s) in clasp.iter().enumerate() {
-    db::insert_source(
-      conn,
-      book_id,
-      "clasp",
-      &s.ref_key,
-      i as i64,
-      s.title.as_deref(),
-      s.author.as_deref(),
-      s.cover_url.as_deref(),
-      s.cover_path.as_ref().map(|p| p.to_string_lossy().into_owned()).as_deref(),
-      s.summary.as_deref(),
-      s.tags.as_deref().and_then(|t| serde_json::to_string(t).ok()).as_deref(),
-      s.series.as_ref().map(|(n, _)| n.as_str()),
-      s.series.as_ref().and_then(|(_, o)| *o),
-      s.editions_json.as_deref(),
+  let tx = conn.unchecked_transaction()?;
+  insert_source_rows(&tx, book_id, clasp, douban)?;
+  tx.commit()
+}
+
+fn insert_source_rows(
+  tx: &rusqlite::Transaction<'_>, book_id: i64, clasp: &[PendingSource], douban: &[PendingSource],
+) -> rusqlite::Result<()> {
+  for (kind, source, items) in [("clasp", "claspclub", clasp), ("douban", "豆瓣", douban)] {
+    if items.is_empty() {
+      continue;
+    }
+    // 删除中间条目会留下空位，新增项必须排在现存最大序号之后。
+    let start: i64 = tx.query_row(
+      "SELECT COALESCE(MAX(position), -1) + 1 FROM sources WHERE book_id=?1 AND kind=?2",
+      rusqlite::params![book_id, kind], |row| row.get(0),
     )?;
-    for c in &s.comments {
-      let _ = db::insert_comment(conn, book_id, c.rating, &c.content, c.usefulness, "claspclub", Some(&s.ref_key));
+    for (i, s) in items.iter().enumerate() {
+      db::insert_source(
+        tx, book_id, kind, &s.ref_key, start + i as i64,
+        s.title.as_deref(), s.author.as_deref(), s.cover_url.as_deref(),
+        s.cover_path.as_ref().map(|p| p.to_string_lossy()).as_deref(),
+        s.summary.as_deref(),
+        s.tags.as_ref().and_then(|t| serde_json::to_string(t).ok()).as_deref(),
+        s.series.as_ref().map(|(n, _)| n.as_str()),
+        s.series.as_ref().and_then(|(_, o)| *o),
+        s.editions_json.as_deref(),
+      )?;
+      for c in &s.comments {
+        db::insert_comment(tx, book_id, c.rating, &c.content, c.usefulness, source, Some(&s.ref_key))?;
+      }
     }
   }
-  for (i, s) in douban.iter().enumerate() {
-    db::insert_source(
-      conn,
-      book_id,
-      "douban",
-      &s.ref_key,
-      i as i64,
-      s.title.as_deref(),
-      s.author.as_deref(),
-      s.cover_url.as_deref(),
-      s.cover_path.as_ref().map(|p| p.to_string_lossy().into_owned()).as_deref(),
-      s.summary.as_deref(),
-      None,
-      None,
-      None,
-      None,
-    )?;
-    for c in &s.comments {
-      let _ = db::insert_comment(conn, book_id, c.rating, &c.content, c.usefulness, "豆瓣", Some(&s.ref_key));
-    }
-  }
-  db::sync_book_source_columns(conn, book_id)?;
-  Ok(())
+  db::sync_book_source_columns(tx, book_id)
 }
 
 /// 导入简介定稿（多条规则）：确认合并且 LLM 可用 → LLM 融合（可打断）；
@@ -1995,10 +1983,11 @@ pub async fn prepare_import(
     )));
   }
 
-  let client = gui_http_client();
+  let client = gui_http_client().ok();
 
   // 标签：以用户编辑值为准；确保当前书库的固定标签（默认"推理小说"）
-  let default_tags = crate::config::AppConfig::load().default_tags();
+  let cfg = crate::config::AppConfig::load();
+  let default_tags = cfg.default_tags();
   let mut tag_list: Vec<String> = tags.iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
   for t in &default_tags {
     if !tag_list.contains(t) {
@@ -2017,11 +2006,15 @@ pub async fn prepare_import(
   };
   let mut clasp_summaries: Vec<String> = Vec::new();
   let mut cover_urls: Vec<String> = Vec::new();
-  let mut series_pairs: Vec<(String, Option<i64>)> = Vec::new();
   let mut clasp_sources: Vec<PendingSource> = Vec::new();
   let push_douban = |urls: &mut Vec<String>, u: String| {
-    if !u.trim().is_empty() && !urls.contains(&u) {
-      urls.push(u);
+    if let Some(id) = spider::douban_subject_id(&u) {
+      let canonical = spider::douban_book_url(&id);
+      if !urls.contains(&canonical) {
+        urls.push(canonical);
+      }
+    } else {
+      warn!("忽略无效豆瓣链接: {u}");
     }
   };
 
@@ -2050,18 +2043,22 @@ pub async fn prepare_import(
     }
 
     // 来源预爬（含详情 API；select! 可打断）
-    let mut ps = tokio::select! {
-      r = crawl_clasp_source(&client, &m.id) => r,
-      _ = cancel.wait_cancelled() => return Err(IngestionError::Cancelled),
+    let ps = if let Some(client) = &client {
+      tokio::select! {
+        r = crawl_clasp_source(client, &m.id) => r,
+        _ = cancel.wait_cancelled() => return Err(IngestionError::Cancelled),
+      }
+    } else {
+      PendingSource::new(&m.id)
     };
     // 快路径简介缺失时用爬取结果补齐
     if fast_summary.is_none() {
-      if let Some(s) = ps.summary.take() {
+      if let Some(s) = ps.summary.clone() {
         clasp_summaries.push(s);
       }
     }
     // 豆瓣链接：版本表精准链接优先，搜索接口推断兜底
-    let derived = ps.douban_url.take().or_else(|| {
+    let derived = ps.douban_url.clone().or_else(|| {
       m.douban_url
         .as_deref()
         .filter(|u| !u.trim().is_empty())
@@ -2075,14 +2072,11 @@ pub async fn prepare_import(
         cover_urls.push(c.to_string());
       }
     }
-    if let Some(s) = ps.series.take() {
-      series_pairs.push(s);
-    }
     clasp_sources.push(ps);
   }
 
   // 系列继承规则：所有 clasp 来源条目系列信息一致时自动沿用（与 CLI 导入一致）
-  if let Some((name, order)) = inherit_series(&series_pairs) {
+  if let Some((name, order)) = source_series(&clasp_sources) {
     meta.series_name = Some(name);
     meta.series_order = order;
   }
@@ -2094,10 +2088,6 @@ pub async fn prepare_import(
   for u in douban_links {
     let u = u.trim();
     if u.is_empty() {
-      continue;
-    }
-    if !u.contains("book.douban.com/subject/") {
-      warn!("忽略无效豆瓣链接: {u}");
       continue;
     }
     push_douban(&mut douban_list, u.to_string());
@@ -2119,9 +2109,13 @@ pub async fn prepare_import(
       total: douban_count,
       message: format!("爬取豆瓣来源 {}/{}：{}", di + 1, douban_count, url),
     });
-    let ps = tokio::select! {
-      r = crawl_douban_source(&client, url) => r,
-      _ = cancel.wait_cancelled() => return Err(IngestionError::Cancelled),
+    let ps = if let Some(client) = &client {
+      tokio::select! {
+        r = crawl_douban_source(client, url) => r,
+        _ = cancel.wait_cancelled() => return Err(IngestionError::Cancelled),
+      }
+    } else {
+      PendingSource::new(url)
     };
     if let Some(s) = ps.summary.clone() {
       douban_summaries.push(s);
@@ -2162,10 +2156,12 @@ pub async fn prepare_import(
   let fusion_error = degraded;
 
   // 阶段五：封面下载（OSS 伪装 → 豆瓣 og:image → EPUB 内嵌封面兜底；多选合并本取第一本封面）
-  let covers_dir = crate::config::AppConfig::load()
+  let covers_dir = cfg
     .covers_dir()
     .unwrap_or_else(|_| crate::config::temp_dir());
-  let cover_path: Option<PathBuf> = if !cover_urls.is_empty() || !meta.douban_urls.is_empty() {
+  let cover_path: Option<PathBuf> = if let Some(client) = &client
+    && (!cover_urls.is_empty() || !meta.douban_urls.is_empty())
+  {
     cancel.check()?;
     progress(TaskProgress {
       phase: "cover".into(),
@@ -2179,7 +2175,7 @@ pub async fn prepare_import(
       .cloned()
       .unwrap_or_else(|| format!("cover-{}", unix_secs()));
     let downloaded = tokio::select! {
-      r = download_cover_robust(&client, &cover_urls, &meta.douban_urls, &covers_dir, &key) => r,
+      r = download_cover_robust(client, &cover_urls, &meta.douban_urls, &covers_dir, &key) => r,
       _ = cancel.wait_cancelled() => return Err(IngestionError::Cancelled),
     };
     match downloaded {
@@ -2198,6 +2194,7 @@ pub async fn prepare_import(
   // 延后到用户在确认弹窗中编辑完元数据后，由 finalize_import 执行
   let fusion_model = llm_usage.first().map(|(m, _)| m.clone());
   Ok(PreparedImport {
+    library_id: cfg.current_library_id().map(str::to_owned),
     file_path: epub_path.to_string_lossy().into_owned(),
     original_path: original_path
       .map(str::to_string)
@@ -2230,6 +2227,9 @@ pub fn finalize_import(
   cover_override: Option<&Path>,
 ) -> Result<(), IngestionError> {
   let cfg = crate::config::AppConfig::load();
+  if cfg.current_library_id() != p.library_id.as_deref() {
+    return Err(IngestionError::Other("预处理期间书库已切换，请重新导入".into()));
+  }
   let lib = cfg.require_library_path().map_err(|e| {
     IngestionError::Other(format!(
       "{e}（写入元数据需要书库，请先运行 library config set <PATH>）"
@@ -2238,18 +2238,8 @@ pub fn finalize_import(
   let series_tuple = p
     .series_name
     .as_ref()
-    .map(|n| (n.as_str(), p.series_order.unwrap_or(1)));
+    .map(|n| (n.as_str(), p.series_order));
   let epub_path = PathBuf::from(&p.file_path);
-  let library_file = crate::library::copy_into_library(
-    &lib,
-    &epub_path,
-    &p.author,
-    &p.title,
-    series_tuple,
-  )
-  .map_err(|e| IngestionError::Other(format!("复制入书库失败: {e}")))?;
-  let library_abs = lib.join(&library_file);
-
   // 封面：确认弹窗上传优先（内容去重落盘），其次预爬封面
   let cover = match cover_override {
     Some(src) => {
@@ -2270,16 +2260,13 @@ pub fn finalize_import(
     None => p.cover_path.as_deref(),
   };
 
-  write_epub_metadata(
-    &library_abs,
-    &p.title,
-    &p.author,
-    &p.tags,
-    Some(p.description.as_str()).filter(|s| !s.trim().is_empty()),
-    p.series_name.as_deref().map(|name| (name, p.series_order)),
-    cover,
-  )
-  .map_err(IngestionError::EpubError)?;
+  let library_file = crate::library::copy_with_metadata(
+    &lib, &epub_path, &p.author, &p.title, series_tuple,
+    |copy| write_epub_metadata(
+      copy, &p.title, &p.author, &p.tags,
+      Some(p.description.as_str()).filter(|s| !s.trim().is_empty()), series_tuple, cover,
+    ).map_err(anyhow::Error::msg),
+  ).map_err(|e| IngestionError::EpubError(format!("书库副本写入失败: {e}")))?;
   info!("EPUB 元数据写入成功");
   p.library_file = library_file;
   Ok(())
@@ -2357,26 +2344,16 @@ pub fn crawled_title_author(
   (title, author)
 }
 
-/// 系列继承规则（导入时）：若所有 clasp 来源条目的系列名一致，则自动取为书籍系列。
-///
-/// - 系列名必须全部一致（任一条目缺系列则视为不一致）
-/// - 卷号：全部一致（含全部缺失）时沿用该卷号；卷号冲突时取首条目卷号
-///   （多来源合并本常为同系列上下册，以第一册卷号为准）
+// 保留每一条来源自身的系列信息。缺少系列的条目也必须参与一致性判定。
+fn source_series(sources: &[PendingSource]) -> Option<(String, Option<i64>)> {
+  let pairs = sources.iter().map(|s| s.series.clone()).collect::<Option<Vec<_>>>()?;
+  inherit_series(&pairs)
+}
+
+/// 仅在所有来源的系列名和卷号完全一致时继承。全部无卷号时只继承系列名。
 pub fn inherit_series(pairs: &[(String, Option<i64>)]) -> Option<(String, Option<i64>)> {
-  let (name, first_order) = pairs.first()?;
-  if !pairs.iter().all(|(n, _)| n == name) {
-    return None;
-  }
-  let mut known: Vec<i64> = pairs.iter().filter_map(|(_, o)| *o).collect();
-  known.sort_unstable();
-  known.dedup();
-  let order = match known.as_slice() {
-    // 全部缺失 → 无卷号；唯一已知卷号 → 沿用；冲突 → 取首条目卷号
-    [] => None,
-    [_] => known.first().copied(),
-    _ => *first_order,
-  };
-  Some((name.clone(), order))
+  let first = pairs.first()?;
+  (!first.0.trim().is_empty() && pairs.iter().all(|p| p == first)).then(|| first.clone())
 }
 
 /// 截断过长的错误信息（LLM API 错误体可能包含整段响应），用于向用户展示
@@ -2420,6 +2397,8 @@ fn edition_label(e: &spider::ClaspEdition) -> String {
 
 /// 非交互式导入第二阶段：同步写入数据库（books + 增强 + 短评 + LLM 用量），返回书籍 ID
 pub fn persist_import(conn: &rusqlite::Connection, p: &PreparedImport) -> rusqlite::Result<i64> {
+  let tx = conn.unchecked_transaction()?;
+  let conn = &tx;
   let clasp_ids_json = serde_json::to_string(&p.clasp_ids).unwrap_or_default();
   let book_id = db::insert_book(
     conn,
@@ -2453,15 +2432,16 @@ pub fn persist_import(conn: &rusqlite::Connection, p: &PreparedImport) -> rusqli
   }
 
   // 归属当前书库（多书库）
-  if let Some(lib_id) = crate::config::AppConfig::load().current_library_id() {
+  if let Some(lib_id) = p.library_id.as_deref() {
     db::set_book_library(conn, book_id, lib_id)?;
   }
   // 来源项目与短评入库（短评带来源定位；来源封面在 insert_source 内登记引用）
-  persist_sources(conn, book_id, &p.sources_clasp, &p.sources_douban)?;
+  insert_source_rows(&tx, book_id, &p.sources_clasp, &p.sources_douban)?;
 
   for (model, usage) in &p.llm_usage {
     db::record_llm_usage(conn, model, usage.prompt_tokens, usage.completion_tokens, usage.total_tokens)?;
   }
+  tx.commit()?;
   Ok(book_id)
 }
 
@@ -2634,7 +2614,7 @@ pub fn find_missing_covers(conn: &rusqlite::Connection) -> Vec<MissingCover> {
 /// 依次尝试候选来源，任一成功即止 —— 本地优先，网络兜底。
 pub async fn try_recover_cover(
   m: &MissingCover,
-  client: &reqwest::Client,
+  client: Option<&reqwest::Client>,
 ) -> Option<(Vec<u8>, String)> {
   let c = &m.candidates;
   // 1) 同书来源的本地缓存（直接读文件）
@@ -2658,6 +2638,7 @@ pub async fn try_recover_cover(
       return Some((bytes, ext));
     }
   }
+  let client = client?;
   // 3) 来源远程直链（OSS，fetch_remote_image 自带 Referer 伪装）
   for u in &c.source_urls {
     if let Ok(bytes) = fetch_remote_image(u).await {
@@ -2706,6 +2687,88 @@ fn io_abort(e: dialoguer::Error) -> IngestionError {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn repaired_epub_can_be_imported_without_touching_original_or_losing_chapters() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original.epub");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&original).unwrap());
+    let opf = r#"<package version="2.0" unique-identifier="uid" xmlns="http://www.idpf.org/2007/opf">
+      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <dc:identifier id="uid">urn:test</dc:identifier><dc:title>旧书名</dc:title><dc:language>zh</dc:language>
+      </metadata>
+      <manifest>
+        <item id="a" href="A.xhtml" media-type="application/xhtml+xml"/>
+        <item id="b" href="a.xhtml" media-type="application/xhtml+xml"/>
+        <item id="c" href="one%20two.xhtml" media-type="application/xhtml+xml"/>
+        <item id="missing" href="absent.xhtml" media-type="application/xhtml+xml"/>
+      </manifest>
+      <spine><itemref idref="a"/><itemref idref="missing"/><itemref idref="b"/><itemref idref="c"/></spine>
+    </package>"#;
+    for (name, content) in [
+      ("mimetype", "application/epub+zip"),
+      ("META-INF/container.xml", r#"<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+        <rootfiles><rootfile full-path="OPS/book.opf" media-type="application/oebps-package+xml"/></rootfiles>
+      </container>"#),
+      ("OPS/book.opf", opf),
+      ("OPS/A.xhtml", "<html><body>第一章</body></html>"),
+      ("OPS/a.xhtml", "<html><body>第二章</body></html>"),
+      ("OPS/one two.xhtml", "<html><body>第三章</body></html>"),
+    ] {
+      zip.start_file(name, zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)).unwrap();
+      zip.write_all(content.as_bytes()).unwrap();
+    }
+    drop(zip.finish().unwrap());
+    let bytes = std::fs::read(&original).unwrap();
+    let fixed = sanitize_epub_if_needed(&original).unwrap().unwrap();
+    let second = sanitize_epub_if_needed(&original).unwrap().unwrap();
+    assert_ne!(fixed, second);
+    assert!(sanitize_epub_if_needed(&fixed).unwrap().is_none());
+    let series = Some(("系列", None));
+    let file = crate::library::copy_with_metadata(dir.path(), &fixed, "甲", "书名", series, |copy| {
+      write_epub_metadata(copy, "书名", "甲", &["推理小说".into()], None, series, None)
+        .map_err(anyhow::Error::msg)
+    }).unwrap();
+    let result = dir.path().join(file);
+    let book = rbook::Epub::open(&result).unwrap();
+    assert_eq!(book.metadata().title().unwrap().value(), "书名");
+    assert!(book.metadata().by_property("calibre:series_index").next().is_none());
+    drop(book);
+    let mut saved = zip::ZipArchive::new(std::fs::File::open(&result).unwrap()).unwrap();
+    for (entry, text) in [("OPS/A.xhtml", "第一章"), ("OPS/a.xhtml", "第二章"), ("OPS/one two.xhtml", "第三章")] {
+      let mut body = String::new();
+      saved.by_name(entry).unwrap().read_to_string(&mut body).unwrap();
+      assert!(body.contains(text));
+    }
+    assert_eq!(std::fs::read(&original).unwrap(), bytes);
+    std::fs::remove_file(fixed).unwrap();
+    std::fs::remove_file(second).unwrap();
+  }
+
+  #[test]
+  fn cover_recovery_replaces_an_incomplete_cache_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = save_cover_dedup(dir.path(), b"cover", "jpg").unwrap();
+    for bytes in [b"".as_slice(), b"wrong".as_slice()] {
+      std::fs::write(&path, bytes).unwrap();
+      let saved = save_cover_dedup(dir.path(), b"cover", "jpg").unwrap();
+      assert_eq!(path, saved);
+      assert_eq!(std::fs::read(&saved).unwrap(), b"cover");
+    }
+    assert!(save_cover_dedup(dir.path(), b"", "png").is_err());
+  }
+
+  #[test]
+  fn truncated_zip_returns_an_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("truncated.epub");
+    for size in [0, 3, 21, 22, 72] {
+      std::fs::write(&path, vec![0; size]).unwrap();
+      assert!(rebuild_via_central_directory(&path).is_err());
+    }
+  }
 
   /// 端到端验证：write_epub_metadata 将封面/标题/作者/简介/系列写入 EPUB
   #[test]
@@ -2881,12 +2944,33 @@ mod tests {
     .collect();
     let out = fix_opf(opf, &valid, "OEBPS/");
     assert!(!out.contains("nav."), "broken item 应被移除");
-    assert!(!out.contains("nav."), "broken itemref 应被移除");
+    assert!(!out.contains(r#"idref="nav""#), "broken itemref 应被移除");
     assert!(out.contains("chapter1.html"), "正常 item 保留");
     assert!(out.contains("css/main.css"), "正常 css item 保留");
   }
 
-  /// OPF manifest 重复 href 去重（sndjj.epub 场景：css/main.css 被声明两次）'
+  /// 合法的资源无需重建。修复损坏的清单时也要保留未损坏的章节及顺序。
+  #[test]
+  fn opf_keeps_distinct_case_encoded_paths_remote_resources_and_remaps_spine() {
+    let chapter = r#"<package><manifest>
+      <item id="a" href="Text/A.xhtml"/>
+      <item id="b" href="Text/a.xhtml"/>
+      <item id="c" href="Text/one%20two.xhtml"/>
+      <item id="d" href="Images/1&amp;2.jpg"/>
+      <item id="e" href="https://example.org/remote.mp3"/>
+    </manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>"#;
+    let paths = ["Text/A.xhtml", "Text/a.xhtml", "Text/one two.xhtml", "Images/1&2.jpg"]
+      .map(|path| format!("OEBPS/{path}")).into_iter().collect();
+    assert!(!opf_needs_fix(chapter, &paths, "OEBPS/"));
+    assert_eq!(fix_opf(chapter, &paths, "OEBPS/"), chapter);
+    let broken = chapter.replace("</manifest>",
+      "<item id='alias' href='./Text/a.xhtml'></item><item id='bad' href='bad.xhtml'/></manifest>")
+      .replace("idref=\"b\"", "idref=\"alias\"").replace("</spine>", "<itemref idref='bad'/></spine>");
+    let repaired = fix_opf(&broken, &paths, "OEBPS/");
+    assert_eq!(repaired, chapter);
+    assert!(!opf_needs_fix(&repaired, &paths, "OEBPS/"));
+  }
+
   #[test]
   fn test_dedupe_opf_manifest() {
     let opf = r#"<manifest>
@@ -2918,21 +3002,24 @@ mod tests {
       inherit_series(&[("馆系列".into(), Some(5)), ("馆系列".into(), Some(5))]),
       Some(("馆系列".into(), Some(5)))
     );
-    // 名称一致、部分条目缺卷号 → 取唯一已知卷号
+    // 名称一致、部分条目缺卷号 → 不猜测卷号
     assert_eq!(
       inherit_series(&[("馆系列".into(), None), ("馆系列".into(), Some(5))]),
-      Some(("馆系列".into(), Some(5)))
+      None
     );
     // 名称一致、卷号全部缺失 → 仅继承系列名
     assert_eq!(
       inherit_series(&[("馆系列".into(), None), ("馆系列".into(), None)]),
       Some(("馆系列".into(), None))
     );
-    // 卷号冲突（同系列上下册合并本）→ 系列名沿用，卷号取首条目（第一册）
+    // 卷号冲突时顺序不能决定结果
     assert_eq!(
       inherit_series(&[("馆系列".into(), Some(1)), ("馆系列".into(), Some(5))]),
-      Some(("馆系列".into(), Some(1)))
+      None
     );
+    let item = PendingSource { series: Some(("馆系列".into(), None)), ..Default::default() };
+    assert_eq!(source_series(std::slice::from_ref(&item)), item.series);
+    assert_eq!(source_series(&[item, PendingSource::default()]), None);
     // 系列名不一致 → 不继承
     assert_eq!(
       inherit_series(&[("馆系列".into(), Some(5)), ("伽利略系列".into(), Some(5))]),
@@ -3013,12 +3100,88 @@ mod tests {
     assert_eq!(t, "Murder on the Links");
   }
 
+  #[tokio::test]
+  #[ignore = "公开样例，需访问 claspclub 与豆瓣"]
+  async fn live_source_refresh_returns_authors() {
+    let client = gui_http_client().unwrap();
+    for (kind, key) in [
+      ("clasp", "cmq0a3te5000tbhl5sydiqlaa"),
+      ("douban", "https://book.douban.com/subject/26771719/"),
+    ] {
+      let (source, warning) = fetch_source_data(&client, kind, key, true).await.unwrap();
+      assert!(source.author.as_deref().is_some_and(|a| !a.trim().is_empty()), "{kind} 作者为空");
+      assert!(source.comments.len() <= 5);
+      assert!(warning.is_none(), "{kind} 评论刷新失败 {warning:?}");
+    }
+  }
+
+  #[test]
+  fn appending_sources_keeps_order_and_rolls_back_both_kinds_on_error() {
+    let conn = db::open_db(":memory:").unwrap();
+    let id = db::insert_book(&conn, "本书", "作者", "推理小说", "orig", "[]").unwrap();
+    let items = ["a", "b", "c"].map(PendingSource::new);
+    persist_sources(&conn, id, &items, &[]).unwrap();
+    db::delete_source(&conn, id, "clasp", "b").unwrap();
+    persist_sources(&conn, id, &[PendingSource::new("d")], &[]).unwrap();
+    let rows = db::list_sources(&conn, id).unwrap();
+    assert_eq!(rows.iter().map(|s| s.position).collect::<Vec<_>>(), [0, 2, 3]);
+
+    conn.execute_batch("CREATE TRIGGER fail_append BEFORE INSERT ON comments
+      BEGIN SELECT RAISE(ABORT, 'rollback'); END;").unwrap();
+    let mut douban = PendingSource::new("豆瓣");
+    douban.comments.push(spider::Comment { rating: None, content: "短评".into(), usefulness: 1 });
+    assert!(persist_sources(&conn, id, &[PendingSource::new("e")], &[douban]).is_err());
+    assert_eq!(db::list_sources(&conn, id).unwrap().len(), 3);
+  }
+
+  #[test]
+  fn source_refresh_is_atomic_preserving_empty_comments_and_personal_reviews() {
+    let conn = db::open_db(":memory:").unwrap();
+    let id = db::insert_book(&conn, "本书", "原作者", "推理小说", "orig", "[]").unwrap();
+    let mut old = PendingSource::new("c1");
+    old.cover_path = Some("old.jpg".into());
+    old.summary = Some("原简介".into());
+    old.comments.push(spider::Comment { rating: None, content: "旧短评".into(), usefulness: 3 });
+    persist_sources(&conn, id, &[old], &[]).unwrap();
+    conn.execute("INSERT INTO comments(book_id,content,is_mine,source_ref) VALUES(?1,'个人书评',1,'c1')",
+      [id]).unwrap();
+    let mut fresh = clasp_details(serde_json::from_str(r#"{
+      "title":"来源名", "authors":[{"name":"甲"},{"name":"乙"}],
+      "tags":[{"name":"本格推理"}], "series":{"name":"馆系列"}
+    }"#).unwrap(), "c1");
+    assert!(save_source_refresh(&conn, id, "clasp", &fresh).unwrap().is_empty());
+    let rows = db::list_sources(&conn, id).unwrap();
+    assert_eq!(rows[0].author, fresh.author);
+    assert!(rows[0].author.as_deref().unwrap().contains('乙'));
+    assert!(rows[0].tags.as_deref().unwrap().contains("本格推理"));
+    assert_eq!(rows[0].series_order, None);
+    assert_eq!(rows[0].cover_path.as_deref(), Some("old.jpg"));
+    assert_eq!(rows[0].summary.as_deref(), Some("原简介"));
+    assert_eq!(db::get_book_detail(&conn, id).unwrap().unwrap().author, "原作者");
+    assert_eq!(db::get_comments_for_book(&conn, id).unwrap().len(), 2);
+    fresh.title = Some("新来源名".into());
+    fresh.comments.push(spider::Comment { rating: Some(5), content: "新短评".into(), usefulness: 5 });
+    conn.execute_batch("CREATE TRIGGER fail_refresh BEFORE INSERT ON comments
+      BEGIN SELECT RAISE(ABORT, 'rollback'); END;").unwrap();
+    assert!(save_source_refresh(&conn, id, "clasp", &fresh).is_err());
+    assert_eq!(db::list_sources(&conn, id).unwrap()[0].title.as_deref(), Some("来源名"));
+    assert_eq!(db::get_comments_for_book(&conn, id).unwrap()[0].content, "旧短评");
+    conn.execute_batch("DROP TRIGGER fail_refresh").unwrap();
+    save_source_refresh(&conn, id, "clasp", &fresh).unwrap();
+    let comments = db::get_comments_for_book(&conn, id).unwrap();
+    assert_eq!(comments[0].content, "新短评");
+    assert_eq!(comments[1].content, "个人书评");
+    fresh.ref_key = "missing".into();
+    assert!(save_source_refresh(&conn, id, "clasp", &fresh).is_err());
+  }
+
   /// persist_import：books + 增强元数据 + 来源项目 + 短评 + LLM 用量一次性写入内存库
   #[test]
   fn test_persist_import() {
     let conn = crate::db::open_db(":memory:").unwrap();
 
     let prepared = PreparedImport {
+      library_id: Some("target".into()),
       file_path: "E:\\books\\原始.epub".into(),
       original_path: "E:\\books\\原始.epub".into(),
       title: "钟表馆事件".into(),
@@ -3053,7 +3216,16 @@ mod tests {
       fusion_error: None,
     };
 
+    conn.execute_batch("CREATE TRIGGER fail_import BEFORE INSERT ON comments
+      BEGIN SELECT RAISE(ABORT, 'rollback'); END;").unwrap();
+    assert!(persist_import(&conn, &prepared).is_err());
+    for table in ["books", "sources", "comments"] {
+      let sql = format!("SELECT COUNT(*) FROM {table}");
+      assert_eq!(conn.query_row(&sql, [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+    conn.execute_batch("DROP TRIGGER fail_import").unwrap();
     let id = persist_import(&conn, &prepared).unwrap();
+    assert_eq!(db::get_book_detail(&conn, id).unwrap().unwrap().library_id.as_deref(), Some("target"));
     let detail = crate::db::get_book_detail(&conn, id).unwrap().unwrap();
     assert_eq!(detail.title, "钟表馆事件");
     assert_eq!(detail.author, "绫辻行人");
@@ -3234,7 +3406,7 @@ mod tests {
       .save(&epub)
       .unwrap();
 
-    let client = gui_http_client();
+    let client = gui_http_client().unwrap();
     // 仅 EPUB 候选 → 提取内嵌封面
     let m = MissingCover {
       book_id: 1,
@@ -3245,7 +3417,7 @@ mod tests {
         ..Default::default()
       },
     };
-    let (bytes, ext) = try_recover_cover(&m, &client).await.expect("应从 EPUB 恢复");
+    let (bytes, ext) = try_recover_cover(&m, None).await.expect("应从 EPUB 恢复");
     assert_eq!(bytes, b"fake jpg bytes");
     assert_eq!(ext, "jpg");
 
@@ -3262,7 +3434,7 @@ mod tests {
         ..Default::default()
       },
     };
-    let (bytes2, ext2) = try_recover_cover(&m2, &client).await.expect("应恢复");
+    let (bytes2, ext2) = try_recover_cover(&m2, None).await.expect("应恢复");
     assert_eq!(bytes2, b"from source cache", "本地缓存优先");
     assert_eq!(ext2, "png");
 
@@ -3273,7 +3445,7 @@ mod tests {
       old_path: None,
       candidates: CoverCandidates::default(),
     };
-    assert!(try_recover_cover(&m3, &client).await.is_none());
+    assert!(try_recover_cover(&m3, Some(&client)).await.is_none());
 
     std::fs::remove_dir_all(&dir).ok();
   }

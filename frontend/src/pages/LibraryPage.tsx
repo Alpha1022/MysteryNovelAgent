@@ -27,7 +27,8 @@ import { useWordCounts } from "../utils/useWordCounts";
 import { compareWords } from "../utils/wordCounts";
 import SearchBar from "../components/SearchBar";
 import StateView from "../components/StateView";
-import AddBookModal, { ensureMysteryTag } from "../components/AddBookModal";
+import AddBookModal from "../components/AddBookModal";
+import { canAutoImport, ensureMysteryTag } from "../utils/importRules";
 import FilterSidebar, { type FilterGroup } from "../components/FilterSidebar";
 import { applyTheme } from "../theme";
 import SettingsModal from "../components/SettingsModal";
@@ -711,7 +712,7 @@ export default function LibraryPage() {
         continue;
       }
 
-      if (autoImport && pv.matched) {
+      if (autoImport && canAutoImport(pv)) {
         // 唯一匹配直连导入（快速路径）；书名/作者优先采用爬取到的
         const params = {
           title: pv.matched.title.trim() || pv.title,

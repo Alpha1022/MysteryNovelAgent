@@ -293,7 +293,7 @@ pub struct LibraryConfig {
   pub path: PathBuf,
   #[serde(default)]
   pub theme: LibraryTheme,
-  /// 导入时固定添加的标签（空则回退"推理小说"）
+  /// 导入时固定添加的标签（始终包含"推理小说"）
   #[serde(default)]
   pub default_tags: Vec<String>,
   /// WebDav 同步（每书库独立开关与凭据）
@@ -326,17 +326,16 @@ impl AppConfig {
     self.current_library().map(|l| l.id.as_str())
   }
 
-  /// 当前书库的固定标签（空则回退"推理小说"不变量）
+  /// 当前书库的固定标签（自动补齐"推理小说"）
   pub fn default_tags(&self) -> Vec<String> {
-    let tags: Vec<String> = self
+    let mut tags: Vec<String> = self
       .current_library()
       .map(|l| l.default_tags.iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect())
       .unwrap_or_default();
-    if tags.is_empty() {
-      vec!["推理小说".to_string()]
-    } else {
-      tags
+    if !tags.iter().any(|t| t == "推理小说") {
+      tags.push("推理小说".into());
     }
+    tags
   }
 
   /// 返回配置文件路径

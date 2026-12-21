@@ -241,7 +241,7 @@ export function updateBookMeta(
   description: string | null,
   seriesName: string | null = null,
   seriesOrder: number | null = null,
-): Promise<void> {
+): Promise<string | null> {
   return invoke("update_book_meta", {
     id,
     title,
@@ -447,13 +447,20 @@ export function webdavPull(libraryId: string, taskId?: string): Promise<WebDavRe
   return invoke("webdav_pull", { libraryId, taskId });
 }
 
-/** 重新爬取单个来源项目的短评（并刷新其元数据），返回新增条数 */
+/** 重新获取单条来源的资料和短评，返回实际写入条数与可能的短评警告。 */
 export function refreshSourceComments(
   bookId: number,
   kind: string,
   refKey: string,
-): Promise<number> {
+): Promise<[number, string | null]> {
   return invoke("refresh_source_comments", { bookId, kind, refKey });
+}
+
+/** 将该来源完整作者写入书籍，返回实际作者和副本写入警告。 */
+export function setSourceAsAuthor(
+  bookId: number, kind: string, refKey: string,
+): Promise<[string, string | null]> {
+  return invoke("set_source_as_author", { bookId, kind, refKey });
 }
 
 /** 将来源项目封面设为本书封面（clasp 项目可传版本封面 URL） */

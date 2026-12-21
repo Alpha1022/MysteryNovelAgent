@@ -7,6 +7,7 @@
 #
 # 触发时机：
 #   - 仅推送 v数字.数字.数字 标签 → 构建五平台产物并创建正式 Release
+#   - 从默认分支手动运行只预热缓存，不接触签名密钥或发布产物
 #   - 上传 workflow artifacts（90 天），全部分发产物挂到对应版本
 #
 # 构建矩阵（GitHub 托管 runner，原生环境无需交叉编译；
@@ -14,7 +15,7 @@
 #   build-windows    windows-latest：Tauri NSIS 安装包
 #   build-linux      ubuntu-24.04：deb + AppImage
 #   build-android    ubuntu-latest：aarch64 + armv7 通用 APK（签名见下）
-#   build-macos      macos-latest（arm64）：universal DMG
+#   build-macos-arch 两个独立 runner 编译，build-macos 合并并验证 universal DMG
 #   build-ios        macos-latest：iOS Rust 编译检查（设备+模拟器双目标；
 #                    tauri 的 Xcode 工程须由 CLI 服务进程编排，直接
 #                    xcodebuild 不可行；无签名分发物，真机需开发者证书）
@@ -29,18 +30,19 @@
 #   四项为必需 —— 缺失时构建前快速报错（keytool 预检口令与别名，
 #   避免全量编译后签名环节才失败）。
 #
-# 注意：私有仓库消耗 Actions 配额（macOS runner 按 10 倍计费），
-#   公开仓库免费；流水线并发做了去重（同分支新推送自动取消旧构建）。
+# 不同 tag 不能互相读取缓存。手动预热在默认分支进行，发布只复用其依赖缓存。
 # ============================================================================
 
 name: build-release
+run-name: ${{ github.event_name == 'push' && format('发布 {0}', github.ref_name) || '预热依赖缓存（不发布）' }}
 
 on:
+  workflow_dispatch:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
-  contents: write # 发布正式 Release
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -56,47 +58,46 @@ env:
 jobs:
   # ------------------------------------------------------------ Windows
   build-windows:
+    if: github.event_name == 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     name: Windows（NSIS 安装包）
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
-      - uses: swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      # 预编译安装 tauri-cli（失败则回退源码编译）
-      - name: 安装 tauri-cli（预编译）
-        uses: taiki-e/install-action@v2
+      - uses: ./.github/actions/setup-tauri
         with:
-          tool: tauri-cli@${{ env.TAURI_CLI_VERSION }}
-        continue-on-error: true
-      - name: 安装 tauri-cli（源码兜底）
-        shell: bash
-        run: |
-          command -v cargo-tauri >/dev/null 2>&1 || cargo install --locked tauri-cli --version "=$TAURI_CLI_VERSION"
-          cargo tauri --version
+          version: ${{ env.TAURI_CLI_VERSION }}
       - name: 前端依赖
         run: npm ci
         working-directory: frontend
       - name: 构建 GUI（NSIS 安装包）
-        run: cargo tauri build --bundles nsis
+        run: cargo tauri build ${{ github.event_name == 'push' && '--bundles nsis' || '--no-bundle' }}
       - name: 收集产物
+        if: github.event_name == 'push'
         shell: bash
         run: |
           mkdir -p dist
           cp target/release/bundle/nsis/*-setup.exe dist/mystery-shelf-windows-x64-setup.exe
       - uses: actions/upload-artifact@v6
+        if: github.event_name == 'push'
         with:
+          compression-level: 0
           name: dist-windows
           path: dist/*
           if-no-files-found: error
 
   # -------------------------------------------------------------- Linux
   build-linux:
+    if: github.event_name == 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     name: Linux（deb/AppImage）
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -116,39 +117,39 @@ jobs:
           sudo apt-get install -y libfuse2 2>/dev/null \
             || sudo apt-get install -y libfuse2t64 2>/dev/null || true
       - uses: dtolnay/rust-toolchain@stable
-      - uses: swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - name: 安装 tauri-cli（预编译）
-        uses: taiki-e/install-action@v2
+      - uses: ./.github/actions/setup-tauri
         with:
-          tool: tauri-cli@${{ env.TAURI_CLI_VERSION }}
-        continue-on-error: true
-      - name: 安装 tauri-cli（源码兜底）
-        run: |
-          command -v cargo-tauri >/dev/null 2>&1 || cargo install --locked tauri-cli --version "=$TAURI_CLI_VERSION"
-          cargo tauri --version
+          version: ${{ env.TAURI_CLI_VERSION }}
       - name: 前端依赖
         run: npm ci
         working-directory: frontend
       - name: 构建 GUI（deb + AppImage）
-        run: cargo tauri build --bundles deb,appimage
+        run: cargo tauri build ${{ github.event_name == 'push' && '--bundles deb,appimage' || '--no-bundle' }}
       - name: 收集产物
+        if: github.event_name == 'push'
         run: |
           mkdir -p dist
           cp target/release/bundle/deb/*.deb dist/mystery-shelf-linux-amd64.deb
           cp target/release/bundle/appimage/*.AppImage dist/mystery-shelf-linux-amd64.AppImage
       - uses: actions/upload-artifact@v6
+        if: github.event_name == 'push'
         with:
+          compression-level: 0
           name: dist-linux
           path: dist/*
           if-no-files-found: error
 
   # ------------------------------------------------------------ Android
   build-android:
+    if: github.event_name == 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     name: Android（arm64+armv7 APK）
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -157,7 +158,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
-      - uses: swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - uses: actions/setup-node@v6
         with:
           node-version: 22
@@ -168,15 +171,9 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: gradle
-      - name: 安装 tauri-cli（预编译）
-        uses: taiki-e/install-action@v2
+      - uses: ./.github/actions/setup-tauri
         with:
-          tool: tauri-cli@${{ env.TAURI_CLI_VERSION }}
-        continue-on-error: true
-      - name: 安装 tauri-cli（源码兜底）
-        run: |
-          command -v cargo-tauri >/dev/null 2>&1 || cargo install --locked tauri-cli --version "=$TAURI_CLI_VERSION"
-          cargo tauri --version
+          version: ${{ env.TAURI_CLI_VERSION }}
       # GitHub runner 自带 Android SDK（ANDROID_HOME 已设置），补装本项目
       # 所需组件：compileSdk 36 / build-tools / NDK（gradle 8.14 + AGP 8.11）
       - name: 验证 SDK 安装恢复脚本
@@ -186,6 +183,7 @@ jobs:
       # 签名：解码 KEYSTORE_BASE64 → keystore 文件并预检（口令/别名正确性），
       # 缺 Secrets 或密钥无效时快速失败 —— 不等全量 Rust 编译后才在签名环节报错
       - name: 准备签名密钥
+        if: github.event_name == 'push'
         env:
           KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
           KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -204,7 +202,21 @@ jobs:
       - name: 前端依赖
         run: npm ci
         working-directory: frontend
+      # Gradle 在配置阶段就要求密钥。预热用一次性测试密钥，APK 不上传。
+      - name: 预热 Android 依赖
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          KEYSTORE_FILE: ${{ runner.temp }}/warmup.jks
+          KEYSTORE_PASSWORD: warmup-only
+          KEY_ALIAS: warmup
+          KEY_PASSWORD: warmup-only
+        run: |
+          keytool -genkeypair -keystore "$KEYSTORE_FILE" -storetype JKS \
+            -storepass "$KEYSTORE_PASSWORD" -keypass "$KEY_PASSWORD" -alias "$KEY_ALIAS" \
+            -keyalg RSA -keysize 2048 -validity 1 -dname "CN=Local Cache Warmup"
+          cargo tauri android build --apk --target aarch64 --target armv7
       - name: 构建 APK
+        if: github.event_name == 'push'
         env:
           # gradle 经环境变量读取签名四项（KEYSTORE_FILE 已入 GITHUB_ENV）
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -212,6 +224,7 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: cargo tauri android build --apk --target aarch64 --target armv7
       - name: 收集产物
+        if: github.event_name == 'push'
         run: |
           set -eu
           mkdir -p dist
@@ -229,50 +242,91 @@ jobs:
           done
           cp "$APK" dist/mystery-shelf-android-universal.apk
       - uses: actions/upload-artifact@v6
+        if: github.event_name == 'push'
         with:
+          compression-level: 0
           name: dist-android
           path: dist/*
           if-no-files-found: error
 
   # -------------------------------------------------------------- macOS
-  build-macos:
-    name: macOS（universal DMG）
-    runs-on: macos-latest # arm64；产物为 universal（同时含 arm64 + x86_64）
-    timeout-minutes: 90
+  build-macos-arch:
+    if: github.event_name == 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    name: macOS 编译（${{ matrix.target }}）
+    runs-on: macos-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
-          # universal-apple-darwin 不是 rustc 目标：tauri CLI 分别构建两架构后 lipo 合并
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: swatinem/rust-cache@v2
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - name: 安装 tauri-cli（预编译）
-        uses: taiki-e/install-action@v2
+      - uses: ./.github/actions/setup-tauri
         with:
-          tool: tauri-cli@${{ env.TAURI_CLI_VERSION }}
-        continue-on-error: true
-      - name: 安装 tauri-cli（源码兜底）
-        run: |
-          command -v cargo-tauri >/dev/null 2>&1 || cargo install --locked tauri-cli --version "=$TAURI_CLI_VERSION"
-          cargo tauri --version
+          version: ${{ env.TAURI_CLI_VERSION }}
       - name: 前端依赖
         run: npm ci
         working-directory: frontend
-      - name: 构建 GUI（universal DMG）
-        run: cargo tauri build --target universal-apple-darwin --bundles dmg
-      - name: 收集产物
+      - name: 编译单架构 GUI
+        run: cargo tauri build --target "${{ matrix.target }}" --no-bundle
+      - uses: actions/upload-artifact@v6
+        if: github.event_name == 'push'
+        with:
+          name: mac-bin-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/mystery-gui
+          retention-days: 3
+          compression-level: 1
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS（universal DMG）
+    needs: build-macos-arch
+    if: github.event_name == 'push'
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: ./.github/actions/setup-tauri
+        with:
+          version: ${{ env.TAURI_CLI_VERSION }}
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: mac-bin-*
+          path: binaries
+      # 与 Tauri 的 universal 构建使用同样的目录和 lipo 合并方式。bundle 不重新编译 Rust。
+      - name: 合并双架构并打包 DMG
         run: |
-          mkdir -p dist
-          cp target/universal-apple-darwin/release/bundle/dmg/*.dmg dist/mystery-shelf-macos-universal.dmg
+          set -euo pipefail
+          out=target/universal-apple-darwin/release
+          mkdir -p "$out" dist
+          lipo -create binaries/mac-bin-{aarch64,x86_64}-apple-darwin/mystery-gui -output "$out/mystery-gui"
+          chmod +x "$out/mystery-gui"
+          lipo -verify_arch arm64 x86_64 "$out/mystery-gui"
+          cargo tauri bundle --target universal-apple-darwin --bundles app,dmg --ci
+          apps=("$out"/bundle/macos/*.app)
+          binary=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${apps[0]}/Contents/Info.plist")
+          lipo -verify_arch arm64 x86_64 "${apps[0]}/Contents/MacOS/$binary"
+          cp "$out"/bundle/dmg/*.dmg dist/mystery-shelf-macos-universal.dmg
       - uses: actions/upload-artifact@v6
         with:
           name: dist-macos
           path: dist/*
+          compression-level: 0
           if-no-files-found: error
 
   # ---------------------------------------------------------------- iOS
@@ -284,15 +338,24 @@ jobs:
   # 阶段内部执行的 cargo build），不产出可分发物 —— 真机安装需 Apple
   # 开发者证书，经 Xcode 打开 gen/apple 归档签名。
   build-ios:
-    name: iOS（Rust 编译检查）
+    if: github.event_name == 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    name: iOS 编译检查（${{ matrix.target }}）
+    # 两个目标使用独立 runner，避免 Tauri 插件并发覆盖 .tauri/tauri-api。
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-ios, aarch64-apple-ios-sim]
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
-      - uses: swatinem/rust-cache@v2
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - uses: actions/setup-node@v6
         with:
           node-version: 22
@@ -302,24 +365,23 @@ jobs:
       - name: 前端构建（编译期依赖）
         run: npm ci && npm run build
         working-directory: frontend
-      # Tauri 插件的构建脚本会先删后建同一份 .tauri/tauri-api。
-      # 分两步顺序构建，避免设备和模拟器并发写入，保留各自内部的 Cargo 并行编译。
-      - name: 编译 Rust（iOS 设备）
-        run: cargo build --release -p mystery-gui --target aarch64-apple-ios
-      - name: 编译 Rust（iOS 模拟器）
-        run: cargo build --release -p mystery-gui --target aarch64-apple-ios-sim
+      - name: 编译 Rust
+        run: cargo build --locked --release -p mystery-gui --target "${{ matrix.target }}"
 
   # -------------------------------------------------------------- 发布
   publish:
+    permissions:
+      contents: write
     name: 发布
     needs: [build-windows, build-linux, build-android, build-macos, build-ios]
     if: >-
-      startsWith(github.ref, 'refs/tags/v')
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v7
         with:
+          pattern: dist-*
           path: dist
           merge-multiple: true
       - name: 发布
@@ -330,11 +392,23 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -eu
+          for file in windows-x64-setup.exe linux-amd64.deb linux-amd64.AppImage android-universal.apk macos-universal.dmg; do
+            test -s "dist/mystery-shelf-$file"
+          done
+          test "$(find dist -type f | wc -l)" -eq 5
           echo "本次产物："; ls -la dist/
           gh release create "$GITHUB_REF_NAME" dist/* \
             -R "$REPO" \
             --title "Release ${GITHUB_REF_NAME}" \
-            --notes "标签 ${GITHUB_REF_NAME} 的自动构建产物：
+            --notes "### 升级提示
+
+          - 坚果云大书库会自动分目录。请先将所有同步设备升级到 v0.1.9 或更高版本，再推送书库。旧客户端无法识别分目录。
+          - 在「来源管理」中可重新获取全部来源并选择采用作者。编辑系列时可以留空卷号。修改 EPUB 元数据可能改变 Readest 指纹，建议先备份阅读数据。
+
+          [本版使用说明](https://github.com/${REPO}/blob/${GITHUB_REF_NAME}/README.md)
+
+          ### 安装包
+
           - Windows：mystery-shelf-windows-x64-setup.exe（NSIS 安装包）
           - Linux：deb / AppImage
           - Android：universal APK（arm64 + armv7）

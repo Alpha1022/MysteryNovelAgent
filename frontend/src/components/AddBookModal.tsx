@@ -11,19 +11,11 @@ import {
 } from "../api/tauri";
 import type { ClaspMatch, EpubPreview, ImportResult, PreparedPreview } from "../types";
 import RemoteCover from "./RemoteCover";
+import SeriesFields from "./SeriesFields";
 import EpubCover from "./EpubCover";
 import { FileImg } from "./fileSrc";
 import { useConfirm } from "./ConfirmDialog";
-
-/** 确保包含当前书库的固定标签（默认"推理小说"；数据不变量） */
-export function ensureMysteryTag(tags: string[], defaults: string[] = ["推理小说"]): string[] {
-  const list = tags.map((t) => t.trim()).filter(Boolean);
-  for (const d of defaults) {
-    const t = d.trim();
-    if (t && !list.includes(t)) list.push(t);
-  }
-  return list;
-}
+import { ensureMysteryTag } from "../utils/importRules";
 
 interface Props {
   preview: EpubPreview;
@@ -587,28 +579,13 @@ export default function AddBookModal({
                   />
                 </label>
 
-                <div className="series-row">
-                  <label className="modal-label">
-                    系列
-                    <input
-                      value={seriesName}
-                      placeholder="无系列"
-                      onChange={(e) => setSeriesName(e.target.value)}
-                      disabled={busy}
-                    />
-                  </label>
-                  <label className="modal-label">
-                    卷号
-                    <input
-                      type="number"
-                      value={seriesOrder}
-                      min={1}
-                      placeholder="可留空"
-                      onChange={(e) => setSeriesOrder(e.target.value)}
-                      disabled={busy || !seriesName.trim()}
-                    />
-                  </label>
-                </div>
+                <SeriesFields
+                  name={seriesName}
+                  order={seriesOrder}
+                  disabled={busy}
+                  setName={setSeriesName}
+                  setOrder={setSeriesOrder}
+                />
 
                 <div className="modal-label">
                   <div className="label-row">
@@ -628,8 +605,8 @@ export default function AddBookModal({
                   />
                 </div>
 
-                {!preview.is_chinese && (
-                  <div className="modal-warn">书名不是中文，请确认或修改后再导入</div>
+                {(!preview.is_chinese || !/[\u4e00-\u9fff]/.test(title)) && (
+                  <div className="modal-warn">原书名或候选书名不含汉字，请确认或修改后再导入</div>
                 )}
               </div>
             </div>

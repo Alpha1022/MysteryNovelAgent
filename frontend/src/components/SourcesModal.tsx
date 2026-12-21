@@ -15,22 +15,25 @@ import {
   resetBookTags,
   saveSourceOrder,
   searchClasp,
+  setSourceAsAuthor,
   setSourceAsCover,
   setSourceAsDescription,
 } from "../api/tauri";
 import type { ClaspMatch, SourceItem } from "../types";
 import RemoteCover from "./RemoteCover";
+import { refreshSources } from "../utils/sourceRefresh";
 
 interface Props {
   bookId: number;
   bookTitle: string;
+  bookAuthor: string;
   onClose: (changed: boolean) => void;
 }
 
 type Tab = "clasp" | "douban";
 
 /** 来源管理弹窗：claspclub / 豆瓣两个选项卡，均可增删、清空、拖拽排序 */
-export default function SourcesModal({ bookId, bookTitle, onClose }: Props) {
+export default function SourcesModal({ bookId, bookTitle, bookAuthor, onClose }: Props) {
   const { confirm, confirmElement } = useConfirm();
   const [sources, setSources] = useState<SourceItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -38,6 +41,16 @@ export default function SourcesModal({ bookId, bookTitle, onClose }: Props) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [author, setAuthor] = useState(bookAuthor);
+  const [issues, setIssues] = useState<string[]>([]);
+  const [progress, setProgress] = useState("");
+  const stop = useRef(false);
+  const [stopping, setStopping] = useState(false);
+  const status = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (notice || error) status.current?.scrollIntoView({ block: "nearest" });
+  }, [notice, error]);
 
   // 添加面板：clasp 内联搜索 / 粘贴链接；豆瓣粘贴链接
   const [panel, setPanel] = useState<"none" | "search" | "paste">("none");
@@ -63,7 +76,9 @@ export default function SourcesModal({ bookId, bookTitle, onClose }: Props) {
     let cancelled = false;
     listSources(bookId)
       .then((list) => {
-        if (!cancelled) setSources(list);
+        if (cancelled) return;
+        setSources(list);
+        if (list.length && list.every((s) => s.kind === "douban")) setTab("douban");
       })
       .catch((e) => {
         if (!cancelled) setError(String(e));
@@ -73,16 +88,27 @@ export default function SourcesModal({ bookId, bookTitle, onClose }: Props) {
       });
     return () => {
       cancelled = true;
+      stop.current = true;
     };
   }, [bookId]);
 
   const items = sources.filter((s) => s.kind === tab);
   const withSummary = sources.filter((s) => (s.summary ?? "").trim() !== "");
+  const claspCount = sources.filter((s) => s.kind === "clasp").length;
+  const switchTab = (next: Tab) => {
+    if (next === tab) return;
+    setTab(next);
+    setPanel("none");
+    setExpanded(null);
+    setPasteText("");
+    setHoverTip(null);
+  };
 
   const run = async (key: string, fn: () => Promise<void>) => {
     if (busyKey) return;
     setError(null);
     setNotice(null);
+    setIssues([]);
     setBusyKey(key);
     try {
       await fn();
@@ -169,6 +195,11 @@ export default function SourcesModal({ bookId, bookTitle, onClose }: Props) {
 
   const onDelete = (s: SourceItem) =>
     run(`del-${s.ref_key}`, async () => {
+      if (!(await confirm({
+        title: "删除来源",
+        message: `移除「${s.title || s.ref_key}」和它的短评？个人书评会保留。`,
+        okLabel: "删除", danger: true,
+      }))) return;
       const list = await deleteSource(bookId, s.kind, s.ref_key);
       setSources(list);
       changedRef.current = true;
@@ -191,17 +222,44 @@ export default function SourcesModal({ bookId, bookTitle, onClose }: Props) {
   const onRefreshMeta = (s: SourceItem) =>
     run(`rf-${s.ref_key}`, async () => {
       await refreshSourceMeta(bookId, s.kind, s.ref_key);
+      changedRef.current = true;
       const list = await listSources(bookId);
       setSources(list);
-      changedRef.current = true;
       setNotice("来源数据已更新");
     });
 
-  const onRefreshComments = (s: SourceItem) =>
-    run(`rc-${s.ref_key}`, async () => {
-      const n = await refreshSourceComments(bookId, s.kind, s.ref_key);
+  const onRefresh = (one?: SourceItem) =>
+    run(one ? `rc-${one.ref_key}` : "all", async () => {
+      stop.current = false;
+      setStopping(false);
+      setExpanded(null);
+      setPanel("none");
+      const queue = one ? [one] : sources;
+      try {
+        const result = await refreshSources(
+          queue,
+          (s) => refreshSourceComments(bookId, s.kind, s.ref_key),
+          (i, n, title) => setProgress(`正在获取 ${i} / ${n} · ${title}`),
+          () => stop.current,
+        );
+        if (result.updated > 0) changedRef.current = true;
+        setIssues(result.issues);
+        const status = result.stopped ? "已停止" : "获取完成";
+        const kept = result.kept ? `，${result.kept} 个来源未替换短评` : "";
+        setNotice(`${status} · 更新 ${result.updated} / ${queue.length} 个来源、${result.comments} 条短评${kept}`);
+        setSources(await listSources(bookId));
+      } finally {
+        setProgress("");
+      }
+    });
+
+  const onSetAuthor = (s: SourceItem) =>
+    run(`author-${s.ref_key}`, async () => {
+      const [name, warning] = await setSourceAsAuthor(bookId, s.kind, s.ref_key);
+      setAuthor(name);
       changedRef.current = true;
-      setNotice(`已重抓 ${n} 条短评`);
+      setNotice(`已采用作者「${name}」`);
+      if (warning) setError(warning);
     });
 
   const onSetCover = (s: SourceItem, editionUrl?: string) =>
@@ -306,11 +364,11 @@ export default function SourcesModal({ bookId, bookTitle, onClose }: Props) {
     const [moved] = reordered.splice(from, 1);
     reordered.splice(to, 0, moved);
     const others = sources.filter((s) => s.kind !== tab);
-    setSources([...reordered, ...others]);
-    changedRef.current = true;
-    saveSourceOrder(bookId, tab, reordered.map((s) => s.ref_key)).catch((e) =>
-      setError(String(e)),
-    );
+    void run("order", async () => {
+      await saveSourceOrder(bookId, tab, reordered.map((s) => s.ref_key));
+      setSources(tab === "clasp" ? [...reordered, ...others] : [...others, ...reordered]);
+      changedRef.current = true;
+    });
   };
 
   const tabLabel = tab === "clasp" ? "claspclub" : "豆瓣";
@@ -319,84 +377,73 @@ export default function SourcesModal({ bookId, bookTitle, onClose }: Props) {
     <>
       <div className="modal-overlay">
         <div className="modal sources-modal">
-        <h2 className="modal-title">来 源 管 理</h2>
-        <div className="modal-file">《{bookTitle}》</div>
-
-        <div className="src-tabs">
-          <button
-            className={`tab ${tab === "clasp" ? "active" : ""}`}
-            onClick={() => setTab("clasp")}
-          >
-            claspclub {sources.filter((s) => s.kind === "clasp").length}
-          </button>
-          <button
-            className={`tab ${tab === "douban" ? "active" : ""}`}
-            onClick={() => setTab("douban")}
-          >
-            豆瓣 {sources.filter((s) => s.kind === "douban").length}
-          </button>
-        </div>
-
-        <div className="src-toolbar">
-          {tab === "clasp" && (
-            <>
-              <button
-                className="btn small"
-                onClick={openSearch}
-                disabled={busyKey != null}
-              >
-                搜索添加
-              </button>
-              <button
-                className="btn small"
-                onClick={() => setPanel(panel === "paste" ? "none" : "paste")}
-                disabled={busyKey != null}
-              >
-                粘贴链接
-              </button>
-            </>
-          )}
-          {tab === "douban" && (
-            <button
-              className="btn small"
-              onClick={() => setPanel(panel === "paste" ? "none" : "paste")}
-              disabled={busyKey != null}
-            >
-              添加链接
+        <header className="src-header">
+          <div>
+            <h2 className="modal-title">来源管理</h2>
+            <div className="src-book">《{bookTitle}》</div>
+            <div className="src-current">书架作者 · {author || "未填写"}</div>
+          </div>
+          {busyKey === "all" ? (
+            <button className="btn" disabled={stopping} onClick={() => {
+              stop.current = true;
+              setStopping(true);
+            }}>
+              {stopping ? "正在停止…" : "停止获取"}
+            </button>
+          ) : (
+            <button className="btn primary" onClick={() => onRefresh()}
+              disabled={loading || !!busyKey || !sources.length}>
+              重新获取全部
             </button>
           )}
-          <span className="src-toolbar-hint">拖拽项目可排序</span>
-          <span className="src-flex" />
-          <button
-            className="btn small"
-            onClick={onResetSeries}
-            disabled={busyKey != null || sources.filter((s) => s.kind === "clasp").length === 0}
-            title="按 claspclub 来源的系列信息重设本书系列（全部来源系列一致时才可采用）"
-          >
+        </header>
+        <p className="src-hint">同时更新 claspclub 和豆瓣的资料与短评。书架信息可在下方单独采用。</p>
+        <div className="src-status" ref={status} aria-live="polite">
+          {progress && <div className="src-progress">{progress}</div>}
+          {notice && <div className="src-notice">{notice}</div>}
+          {issues.length > 0 && (
+            <details className="src-issues" open>
+              <summary>{issues.length} 个来源未完整更新</summary>
+              <ul>{issues.map((issue, i) => <li key={i}>{issue}</li>)}</ul>
+            </details>
+          )}
+          {error && <div className="modal-error">{error}</div>}
+        </div>
+        <div className="src-book-actions">
+          <span>更新书架</span>
+          <button className="link-btn" onClick={onResetSeries} disabled={!!busyKey || !claspCount}
+            title="所有 claspclub 来源的系列和卷号均一致时采用">
             {busyKey === "reset-series" ? "重设中…" : "重设系列"}
           </button>
-          <button
-            className="btn small"
-            onClick={onResetTags}
-            disabled={busyKey != null || sources.filter((s) => s.kind === "clasp").length === 0}
-            title="按 claspclub 来源的标签并集重设本书标签（豆瓣来源不含标签）"
-          >
+          <button className="link-btn" onClick={onResetTags} disabled={!!busyKey || !claspCount}
+            title="合并 claspclub 来源标签和书库默认标签">
             {busyKey === "reset-tags" ? "重设中…" : "重设标签"}
           </button>
-          <button
-            className="btn small"
-            onClick={onMergeDescriptions}
-            disabled={busyKey != null || withSummary.length < 2}
-            title="将所有来源项目的简介经 LLM 合并为一段简体中文简介"
-          >
-            {busyKey === "merge-desc" ? "合并中…" : "生成合并简介"}
+          <button className="link-btn" onClick={onMergeDescriptions}
+            disabled={!!busyKey || withSummary.length < 2} title="用 LLM 合并至少两个来源的简介">
+            {busyKey === "merge-desc" ? "合并中…" : "合并简介"}
           </button>
-          <button
-            className="btn small danger-btn"
-            onClick={onClear}
-            disabled={busyKey != null || items.length === 0}
-          >
-            清空
+        </div>
+        <div className="src-toolbar">
+          <div className="src-tabs">
+            <button className={`tab ${tab === "clasp" ? "active" : ""}`}
+              disabled={!!busyKey} onClick={() => switchTab("clasp")}>
+              claspclub {claspCount}
+            </button>
+            <button className={`tab ${tab === "douban" ? "active" : ""}`}
+              disabled={!!busyKey} onClick={() => switchTab("douban")}>
+              豆瓣 {sources.length - claspCount}
+            </button>
+          </div>
+          <span className="src-flex" />
+          {tab === "clasp" && (
+            <button className="btn small" onClick={openSearch} disabled={!!busyKey || loading}>
+              搜索添加
+            </button>
+          )}
+          <button className="btn small" onClick={() => setPanel(panel === "paste" ? "none" : "paste")}
+            disabled={!!busyKey || loading}>
+            {panel === "paste" ? "收起" : "粘贴链接"}
           </button>
         </div>
 
@@ -510,6 +557,14 @@ export default function SourcesModal({ bookId, bookTitle, onClose }: Props) {
                   ⠿
                 </span>
                 <span className="src-order">{i + 1}</span>
+                {items.length > 1 && (
+                  <div className="src-move">
+                    <button aria-label="上移来源" disabled={!!busyKey || i === 0}
+                      onClick={() => reorder(i, i - 1)}>↑</button>
+                    <button aria-label="下移来源" disabled={!!busyKey || i === items.length - 1}
+                      onClick={() => reorder(i, i + 1)}>↓</button>
+                  </div>
+                )}
                 {s.cover_path ? (
                   <FileImg
                     className="src-cover"
@@ -524,7 +579,7 @@ export default function SourcesModal({ bookId, bookTitle, onClose }: Props) {
                 )}
                 <div className="src-info">
                   <div className="src-title">{s.title || s.ref_key}</div>
-                  {s.author && <div className="src-author">{s.author}</div>}
+                  <div className="src-author">{s.author || "暂无作者"}</div>
                   {s.kind === "clasp" && s.series_name && (
                     <div className="src-series">
                       系列：{s.series_name}
@@ -545,16 +600,22 @@ export default function SourcesModal({ bookId, bookTitle, onClose }: Props) {
                   </button>
                 </div>
                 <div className="src-actions">
+                  <button className="link-btn small-link"
+                    disabled={!!busyKey || !s.author?.trim() || s.author.trim() === author}
+                    onClick={() => onSetAuthor(s)}>
+                    {busyKey === `author-${s.ref_key}` ? "采用中…" :
+                      s.author?.trim() && s.author.trim() === author ? "作者已采用" : "采用作者"}
+                  </button>
                   <button
                     className="link-btn small-link"
-                    disabled={busyKey != null}
+                    disabled={!!busyKey || (!s.cover_url && !s.cover_path && !s.editions.length)}
                     onClick={() =>
                       s.kind === "clasp" && s.editions.length > 0
                         ? setExpanded(expanded === s.ref_key ? null : s.ref_key)
                         : onSetCover(s)
                     }
                   >
-                    设为封面
+                    采用封面
                   </button>
                   <button
                     className="link-btn small-link"
@@ -565,21 +626,22 @@ export default function SourcesModal({ bookId, bookTitle, onClose }: Props) {
                     onMouseLeave={() => setHoverTip(null)}
                     onClick={() => onSetDescription(s)}
                   >
-                    设为简介
+                    采用简介
                   </button>
+                  <span className="src-flex" />
                   <button
                     className="link-btn small-link"
                     disabled={busyKey != null}
                     onClick={() => onRefreshMeta(s)}
                   >
-                    {busyKey === `rf-${s.ref_key}` ? "更新中…" : "更新数据"}
+                    {busyKey === `rf-${s.ref_key}` ? "更新中…" : "仅更新资料"}
                   </button>
                   <button
                     className="link-btn small-link"
                     disabled={busyKey != null}
-                    onClick={() => onRefreshComments(s)}
+                    onClick={() => onRefresh(s)}
                   >
-                    {busyKey === `rc-${s.ref_key}` ? "重抓中…" : "重抓短评"}
+                    {busyKey === `rc-${s.ref_key}` ? "获取中…" : "更新资料与短评"}
                   </button>
                   <button
                     className="link-btn small-link danger"
@@ -590,18 +652,27 @@ export default function SourcesModal({ bookId, bookTitle, onClose }: Props) {
                   </button>
                 </div>
 
-                {/* clasp 版本封面选择（预爬本地文件） */}
+                {/* 部分条目的主封面不在版本列表中。 */}
                 {expanded === s.ref_key && s.editions.length > 0 && (
                   <div className="edition-grid">
+                    {(s.cover_url || s.cover_path) && !s.editions.some((ed) => ed.url === s.cover_url) && (
+                      <button className="cover-item" disabled={!!busyKey} onClick={() => onSetCover(s)}>
+                        {s.cover_url
+                          ? <RemoteCover url={s.cover_url} title={s.title ?? ""} className="cover-img" />
+                          : <FileImg path={s.cover_path ?? ""} alt={s.title ?? ""} className="cover-img" lazy />}
+                        <span className="cover-label">主封面</span>
+                      </button>
+                    )}
                     {s.editions.map((ed) => (
-                      <div
+                      <button
                         key={ed.url}
+                        disabled={!!busyKey}
                         className={`cover-item ${busyKey === `cv-${s.ref_key}-${ed.url}` ? "busy" : ""}`}
                         onClick={() => onSetCover(s, ed.url)}
                       >
                         <RemoteCover url={ed.url} title={s.title ?? ""} className="cover-img" />
-                        <div className="cover-label">{ed.label}</div>
-                      </div>
+                        <span className="cover-label">{ed.label}</span>
+                      </button>
                     ))}
                   </div>
                 )}
@@ -610,14 +681,16 @@ export default function SourcesModal({ bookId, bookTitle, onClose }: Props) {
           </div>
         )}
 
-        {error && <div className="modal-error">{error}</div>}
-        {notice && <div className="src-notice">{notice}</div>}
-
-        <div className="modal-actions">
-          <button className="btn" onClick={() => onClose(changedRef.current)}>
-            关 闭
+        <footer className="modal-actions src-footer">
+          <button className="link-btn small-link danger" onClick={onClear}
+            disabled={!!busyKey || !items.length}>
+            清空{tabLabel}来源
           </button>
-        </div>
+          <span className="src-flex" />
+          <button className="btn" disabled={!!busyKey} onClick={() => onClose(changedRef.current)}>
+            关闭
+          </button>
+        </footer>
         {confirmElement}
         </div>
       </div>

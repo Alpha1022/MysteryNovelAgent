@@ -1,4 +1,4 @@
-use rusqlite::{Connection, Result as SqlResult};
+use rusqlite::{Connection, OptionalExtension, Result as SqlResult};
 use serde::Serialize;
 use std::path::Path;
 use tracing::{info, warn};
@@ -126,7 +126,7 @@ fn migrate(conn: &Connection) -> SqlResult<()> {
   // 来源项目的系列信息（仅 claspclub 来源有）
   let _ = conn.execute("ALTER TABLE sources ADD COLUMN series_name TEXT", []);
   let _ = conn.execute("ALTER TABLE sources ADD COLUMN series_order INTEGER", []);
-  seed_cover_refs(conn);
+  seed_cover_refs(conn)?;
   Ok(())
 }
 
@@ -143,42 +143,32 @@ pub fn assign_legacy_books(conn: &Connection, library_id: &str) -> SqlResult<usi
 /// 每次打开数据库时重建计数表：计数 = books.cover_path 引用 + sources.cover_path
 /// 引用 + sources.editions JSON 内版本封面路径的出现次数。仅在打开时执行，
 /// 无并发增减，重算结果即为精确值。WebDav 从云端同步后也调用以重算。
-pub fn seed_cover_refs(conn: &Connection) {
-  let _ = conn.execute("DELETE FROM cover_refs", []);
-  let _ = conn.execute_batch(
-    "INSERT INTO cover_refs (path, refs)
-     SELECT p,
-            (SELECT COUNT(*) FROM books WHERE cover_path = p)
-          + (SELECT COUNT(*) FROM sources WHERE cover_path = p)
-     FROM (
-       SELECT DISTINCT cover_path AS p FROM books WHERE cover_path IS NOT NULL
-       UNION
-       SELECT DISTINCT cover_path FROM sources WHERE cover_path IS NOT NULL
-     );",
-  );
-  // editions JSON 内的版本封面路径（SQL 无法解析 JSON 数组，Rust 侧补齐）
-  let all: Vec<String> = match conn
-    .prepare("SELECT editions FROM sources WHERE editions IS NOT NULL")
-    .and_then(|mut s| {
-      s.query_map([], |r| r.get::<_, String>(0))
-        .map(|rows| rows.filter_map(|x| x.ok()).collect())
-    }) {
-    Ok(v) => v,
-    Err(_) => return,
-  };
-  let mut counts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-  for json in &all {
-    for p in editions_paths(Some(json)) {
-      *counts.entry(p).or_insert(0) += 1;
-    }
+pub fn seed_cover_refs(conn: &Connection) -> SqlResult<()> {
+  if conn.is_autocommit() {
+    let tx = conn.unchecked_transaction()?;
+    rebuild_cover_refs(&tx)?;
+    tx.commit()
+  } else {
+    rebuild_cover_refs(conn)
   }
-  for (p, c) in counts {
-    let _ = conn.execute(
-      "INSERT INTO cover_refs (path, refs) VALUES (?1, ?2)
-       ON CONFLICT(path) DO UPDATE SET refs = ?2",
-      rusqlite::params![p, c],
-    );
+}
+
+fn rebuild_cover_refs(conn: &Connection) -> SqlResult<()> {
+  conn.execute_batch(
+    "DELETE FROM cover_refs;
+     INSERT INTO cover_refs (path, refs)
+     SELECT path, COUNT(*) FROM (
+       SELECT cover_path AS path FROM books WHERE cover_path IS NOT NULL
+       UNION ALL
+       SELECT cover_path FROM sources WHERE cover_path IS NOT NULL
+     ) GROUP BY path;",
+  )?;
+  let mut stmt = conn.prepare("SELECT editions FROM sources WHERE editions IS NOT NULL")?;
+  let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+  for json in rows {
+    cover_ref_add_editions(conn, Some(&json?))?;
   }
+  Ok(())
 }
 
 /// 封面文件是否仍有有效引用登记（refs > 0；无登记视为无引用）
@@ -189,11 +179,18 @@ pub fn cover_has_ref(conn: &Connection, path: &str) -> SqlResult<bool> {
       rusqlite::params![path],
       |r| r.get(0),
     )
-    .unwrap_or(0);
+    .optional()?.unwrap_or(0);
   Ok(refs > 0)
 }
 
-/// 清扫封面缓存目录：删除无任何引用登记的文件（引用计数重算后调用），返回删除数
+/// 仅同步和清理支持的封面图片。保留 Android 的 .nomedia 和非图片文件。
+pub fn is_cover_name(name: &str) -> bool {
+  !name.starts_with('.') && name.rsplit_once('.').is_some_and(|(_, ext)| {
+    matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif")
+  })
+}
+
+/// 清扫封面缓存目录：删除无任何引用登记的图片（引用计数重算后调用），返回删除数
 pub fn cleanup_unreferenced_covers(conn: &Connection, dir: &Path) -> usize {
   let Ok(entries) = std::fs::read_dir(dir) else {
     return 0;
@@ -201,7 +198,9 @@ pub fn cleanup_unreferenced_covers(conn: &Connection, dir: &Path) -> usize {
   let mut removed = 0usize;
   for entry in entries.flatten() {
     let p = entry.path();
-    if !p.is_file() {
+    if !entry.file_type().is_ok_and(|kind| kind.is_file())
+      || !entry.file_name().to_str().is_some_and(is_cover_name)
+    {
       continue;
     }
     let s = p.to_string_lossy().into_owned();
@@ -230,7 +229,12 @@ fn live_cover_refs(conn: &Connection, path: &str) -> SqlResult<i64> {
     rusqlite::params![path],
     |r| r.get(0),
   )?;
-  Ok(books + sources)
+  let mut versions = 0;
+  let mut stmt = conn.prepare("SELECT editions FROM sources WHERE editions IS NOT NULL")?;
+  for json in stmt.query_map([], |r| r.get::<_, String>(0))? {
+    versions += editions_paths(Some(&json?)).iter().filter(|s| s.as_str() == path).count() as i64;
+  }
+  Ok(books + sources + versions)
 }
 
 /// 封面文件被引用一次：计数 +1（无登记行则新建）
@@ -251,31 +255,19 @@ pub fn cover_ref_release(conn: &Connection, path: &str) -> SqlResult<bool> {
     "UPDATE cover_refs SET refs = refs - 1 WHERE path = ?1 AND refs > 0",
     rusqlite::params![path],
   )?;
-  if updated == 0 {
-    // 未登记（旧数据）：按当前存活引用数补登记后减一
-    let live = live_cover_refs(conn, path)?;
-    let after = live.saturating_sub(1) as i64;
-    conn.execute(
-      "INSERT INTO cover_refs (path, refs) VALUES (?1, ?2)
-       ON CONFLICT(path) DO UPDATE SET refs = ?2",
-      rusqlite::params![path, after],
-    )?;
+  if updated > 0 && cover_has_ref(conn, path)? {
+    return Ok(false);
   }
-  let refs: i64 = conn.query_row(
-    "SELECT refs FROM cover_refs WHERE path = ?1",
-    rusqlite::params![path],
-    |r| r.get(0),
+  let live = live_cover_refs(conn, path)?;
+  if live == 0 {
+    conn.execute("DELETE FROM cover_refs WHERE path = ?1", [path])?;
+    return Ok(true);
+  }
+  conn.execute(
+    "INSERT INTO cover_refs (path, refs) VALUES (?1, ?2)
+     ON CONFLICT(path) DO UPDATE SET refs = ?2",
+    rusqlite::params![path, live],
   )?;
-  if refs <= 0 {
-    conn.execute(
-      "DELETE FROM cover_refs WHERE path = ?1",
-      rusqlite::params![path],
-    )?;
-    // 双保险：仍有书/来源引用时不删文件
-    if live_cover_refs(conn, path)? == 0 {
-      return Ok(true);
-    }
-  }
   Ok(false)
 }
 
@@ -313,7 +305,7 @@ pub fn update_book_enrichment(
        description   = COALESCE(?1, description),
        cover_path    = COALESCE(?2, cover_path),
        series_name   = COALESCE(?3, series_name),
-       series_order  = COALESCE(?4, series_order),
+       series_order  = CASE WHEN ?3 IS NOT NULL THEN ?4 ELSE series_order END,
        library_file  = COALESCE(?5, library_file),
        clasp_ids     = COALESCE(?6, clasp_ids)
      WHERE id = ?7",
@@ -480,38 +472,24 @@ pub fn insert_my_comment(conn: &Connection, book_id: i64, content: &str) -> SqlR
 ///
 /// 释放书籍封面与全部来源封面的引用；返回已无引用的封面路径（调用方删文件）。
 pub fn delete_book(conn: &Connection, book_id: i64) -> SqlResult<Vec<String>> {
-  let mut orphaned: Vec<String> = Vec::new();
-  // 书籍封面引用释放
-  if let Ok(Some(cover)) = conn.query_row(
-    "SELECT cover_path FROM books WHERE id = ?1",
-    rusqlite::params![book_id],
-    |r| r.get::<_, Option<String>>(0),
-  ) {
-    if cover_ref_release(conn, &cover)? {
-      orphaned.push(cover);
+  let cover: Option<String> = conn.query_row(
+    "SELECT cover_path FROM books WHERE id = ?1", [book_id], |r| r.get(0),
+  ).optional()?.flatten();
+  let rows = list_sources(conn, book_id)?;
+  conn.execute("DELETE FROM comments WHERE book_id = ?1", [book_id])?;
+  conn.execute("DELETE FROM sources WHERE book_id = ?1", [book_id])?;
+  conn.execute("DELETE FROM embeddings WHERE book_id = ?1", [book_id])?;
+  conn.execute("DELETE FROM books WHERE id = ?1", [book_id])?;
+  // 先移除记录，归零检查才能看到实际存活的引用。
+  let mut orphaned = Vec::new();
+  for path in cover.into_iter().chain(rows.iter().filter_map(|s| s.cover_path.clone())) {
+    if cover_ref_release(conn, &path)? {
+      orphaned.push(path);
     }
   }
-  // 来源封面与版本封面引用释放
-  for s in list_sources(conn, book_id)? {
-    if let Some(p) = s.cover_path {
-      if cover_ref_release(conn, &p)? {
-        orphaned.push(p);
-      }
-    }
-    orphaned.extend(cover_ref_release_editions(conn, s.editions.as_deref())?);
+  for row in rows {
+    orphaned.extend(cover_ref_release_editions(conn, row.editions.as_deref())?);
   }
-  conn.execute(
-    "DELETE FROM comments WHERE book_id = ?1",
-    rusqlite::params![book_id],
-  )?;
-  conn.execute(
-    "DELETE FROM sources WHERE book_id = ?1",
-    rusqlite::params![book_id],
-  )?;
-  conn.execute(
-    "DELETE FROM books WHERE id = ?1",
-    rusqlite::params![book_id],
-  )?;
   Ok(orphaned)
 }
 
@@ -717,7 +695,7 @@ pub fn get_book_detail(conn: &Connection, book_id: i64) -> SqlResult<Option<Book
         })
       },
     )
-    .ok();
+    .optional()?;
   Ok(result)
 }
 
@@ -839,8 +817,7 @@ pub fn update_book_cover(
       "SELECT cover_path FROM books WHERE id = ?1",
       rusqlite::params![book_id],
       |r| r.get(0),
-    )
-    .unwrap_or(None);
+    )?;
   conn.execute(
     "UPDATE books SET cover_path = ?1 WHERE id = ?2",
     rusqlite::params![cover_path, book_id],
@@ -1066,15 +1043,65 @@ struct RemoteBookRow {
 /// `Path::file_name` 会把整串路径当作文件名，导致同步后封面全部重定位失败。
 fn rebase_cover_path(path: &str, covers_dir: &Path) -> Option<String> {
   let name = path
-    .trim_end_matches(|c| c == '/' || c == '\\')
-    .rsplit(|c| c == '/' || c == '\\')
+    .trim_end_matches(['/', '\\'])
+    .rsplit(['/', '\\'])
     .next()?
     .trim();
-  if name.is_empty() {
+  if !is_cover_name(name) || name.contains([':', '\0']) {
     return None;
   }
   let local = covers_dir.join(name);
-  local.is_file().then(|| local.to_string_lossy().into_owned())
+  local.symlink_metadata().ok()?.is_file().then(|| local.to_string_lossy().into_owned())
+}
+
+fn map_edition_paths(json: &str, map: impl Fn(&str) -> Option<String>) -> String {
+  let Ok(mut editions) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
+    return json.to_string();
+  };
+  for edition in &mut editions {
+    if let Some(path) = edition.get_mut("path")
+      && let Some(old) = path.as_str()
+    {
+      *path = serde_json::Value::from(map(old));
+    }
+  }
+  serde_json::to_string(&editions).unwrap_or_else(|_| json.to_string())
+}
+
+/// 迁移书库副本后，在调用方事务内更新当前书库的封面、来源和版本路径。
+/// 独立缓存路径及其他书库的引用保持不变。
+pub fn relocate_library_covers(
+  conn: &rusqlite::Transaction<'_>, library_id: &str, from: &Path, to: &Path,
+) -> SqlResult<()> {
+  let remap = |path: &str| {
+    if Path::new(path).parent() == Some(from) {
+      rebase_cover_path(path, to).or_else(|| Some(path.to_owned()))
+    } else {
+      Some(path.to_owned())
+    }
+  };
+  let mut stmt = conn.prepare(
+    "SELECT id, cover_path, NULL FROM books WHERE library_id=?1 AND cover_path IS NOT NULL
+     UNION ALL SELECT s.id, s.cover_path, COALESCE(s.editions, '') FROM sources s
+     JOIN books b ON b.id=s.book_id WHERE b.library_id=?1 AND (s.cover_path IS NOT NULL OR s.editions IS NOT NULL)",
+  )?;
+  let rows = stmt.query_map([library_id], |row| Ok((
+    row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?,
+  )))?.collect::<SqlResult<Vec<_>>>()?;
+  drop(stmt);
+  for (id, cover, editions) in rows {
+    let path = cover.as_deref().and_then(remap);
+    if let Some(json) = editions {
+      let updated = map_edition_paths(&json, remap);
+      if updated != json || path != cover {
+        conn.execute("UPDATE sources SET cover_path=?1, editions=NULLIF(?2,'') WHERE id=?3",
+          rusqlite::params![path, updated, id])?;
+      }
+    } else if path != cover {
+      conn.execute("UPDATE books SET cover_path=?1 WHERE id=?2", rusqlite::params![path, id])?;
+    }
+  }
+  seed_cover_refs(conn)
 }
 
 /// 从云端覆盖同步的统计
@@ -1135,13 +1162,7 @@ pub fn replace_library_from_remote(
       douban_urls: r.get(15)?,
     })
   })?;
-  let mut remote_books: Vec<RemoteBookRow> = Vec::new();
-  for row in rows {
-    match row {
-      Ok(b) => remote_books.push(b),
-      Err(e) => warn!("远端书籍行读取失败，已跳过: {e}"),
-    }
-  }
+  let remote_books = rows.collect::<SqlResult<Vec<_>>>()?;
   drop(stmt);
 
   let mut stats = ReplaceStats::default();
@@ -1246,12 +1267,13 @@ pub fn replace_library_from_remote(
       "DELETE FROM sources WHERE book_id = ?1",
       rusqlite::params![id],
     )?;
+    tx.execute("DELETE FROM embeddings WHERE book_id = ?1", [id])?;
     tx.execute("DELETE FROM books WHERE id = ?1", rusqlite::params![id])?;
     stats.deleted += 1;
   }
 
   if stats.updated > 0 || stats.inserted > 0 || stats.deleted > 0 {
-    seed_cover_refs(&tx);
+    seed_cover_refs(&tx)?;
   }
   tx.commit()?;
   Ok(stats)
@@ -1279,10 +1301,7 @@ fn copy_remote_comments(
       r.get::<_, Option<String>>(5)?,
     ))
   })?;
-  let mut copied: Vec<(Option<i32>, String, i32, String, i32, Option<String>)> = Vec::new();
-  for row in rows.flatten() {
-    copied.push(row);
-  }
+  let copied = rows.collect::<SqlResult<Vec<_>>>()?;
   drop(stmt);
   for (rating, content, usefulness, source, is_mine, source_ref) in copied {
     conn.execute(
@@ -1323,14 +1342,12 @@ fn copy_remote_sources(
       r.get::<_, Option<String>>(11)?,
     ))
   })?;
-  let mut copied: Vec<(String, String, i64, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<i64>, Option<String>)> = Vec::new();
-  for row in rows.flatten() {
-    copied.push(row);
-  }
+  let copied = rows.collect::<SqlResult<Vec<_>>>()?;
   drop(stmt);
   for (kind, r#ref, position, title, author, cover_url, cover_path, summary, tags, series_name, series_order, editions) in copied {
     let cover_local =
       cover_path.as_deref().and_then(|p| rebase_cover_path(p, covers_dir));
+    let editions = editions.map(|json| map_edition_paths(&json, |p| rebase_cover_path(p, covers_dir)));
     conn.execute(
       "INSERT INTO sources (book_id, kind, ref, position, title, author, cover_url, cover_path,
                             summary, tags, series_name, series_order, editions)
@@ -1397,13 +1414,12 @@ pub fn update_source_meta(
   series_order: Option<i64>,
   editions: Option<&str>,
 ) -> SqlResult<Vec<String>> {
-  let old: Option<(Option<String>, Option<String>, Option<String>)> = conn
+  let (old_cover, old_editions): (Option<String>, Option<String>) = conn
     .query_row(
-      "SELECT cover_path, tags, editions FROM sources WHERE book_id = ?1 AND kind = ?2 AND ref = ?3",
+      "SELECT cover_path, editions FROM sources WHERE book_id = ?1 AND kind = ?2 AND ref = ?3",
       rusqlite::params![book_id, kind, ref_key],
-      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )
-    .ok();
+      |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
   conn.execute(
     "UPDATE sources SET
        title        = COALESCE(?1, title),
@@ -1422,25 +1438,22 @@ pub fn update_source_meta(
     ],
   )?;
   let mut orphaned: Vec<String> = Vec::new();
-  let (old_cover, _old_tags, old_editions) = match &old {
-    Some((c, t, e)) => (c.as_deref(), t.as_deref(), e.as_deref()),
-    None => (None, None, None),
-  };
-  // 主封面路径转移
+  let (old_cover, old_editions) = (old_cover.as_deref(), old_editions.as_deref());
+  // 先加后减，主封面和版本封面交换路径时不会误判为孤儿。
+  if old_editions != editions {
+    cover_ref_add_editions(conn, editions)?;
+  }
   if old_cover != cover_path {
-    if let Some(old_path) = old_cover {
-      if cover_ref_release(conn, old_path)? {
-        orphaned.push(old_path.to_string());
-      }
-    }
     if let Some(p) = cover_path {
       cover_ref_add(conn, p)?;
+    }
+    if let Some(old_path) = old_cover && cover_ref_release(conn, old_path)? {
+      orphaned.push(old_path.to_string());
     }
   }
   // 版本封面集合转移（内容不变时跳过，避免重复增减）
   if old_editions != editions {
     orphaned.extend(cover_ref_release_editions(conn, old_editions)?);
-    cover_ref_add_editions(conn, editions)?;
   }
   Ok(orphaned)
 }
@@ -1460,7 +1473,10 @@ pub fn delete_source(
       rusqlite::params![book_id, kind, ref_key],
       |r| Ok((r.get(0)?, r.get(1)?)),
     )
-    .ok();
+    .optional()?;
+  if row.is_none() {
+    return Ok((false, Vec::new()));
+  }
   let n = conn.execute(
     "DELETE FROM sources WHERE book_id = ?1 AND kind = ?2 AND ref = ?3",
     rusqlite::params![book_id, kind, ref_key],
@@ -1821,6 +1837,27 @@ mod tests {
     assert!(!cover_ref_release(&conn, p2).unwrap());
   }
 
+  #[test]
+  fn deleting_shared_cover_keeps_other_books_and_editions() {
+    let conn = test_conn();
+    let a = insert_book(&conn, "甲", "", "", "a", "[]").unwrap();
+    let b = insert_book(&conn, "乙", "", "", "b", "[]").unwrap();
+    let p = "shared.jpg";
+    update_book_cover(&conn, a, p).unwrap();
+    update_book_cover(&conn, b, p).unwrap();
+    let editions = r#"[{"path":"shared.jpg"}]"#;
+    insert_source(&conn, b, "clasp", "b", 0, None, None, None, None, None,
+      None, None, None, Some(editions)).unwrap();
+    seed_cover_refs(&conn).unwrap();
+    assert!(delete_book(&conn, a).unwrap().is_empty());
+    assert!(update_book_cover(&conn, b, "new.jpg").unwrap().is_none());
+    assert!(cover_has_ref(&conn, p).unwrap());
+    let (_, released) = delete_source(&conn, b, "clasp", "b").unwrap();
+    assert_eq!(released, [p]);
+    assert!(!cover_has_ref(&conn, p).unwrap());
+    assert_eq!(delete_book(&conn, b).unwrap(), ["new.jpg"]);
+  }
+
   /// 打开（或创建）本地 SQLite 数据库的 VACUUM INTO 快照：
   /// 绑定参数路径可用，产出的快照文件可直接独立打开（推送数据库快照的机制）
   #[test]
@@ -1840,6 +1877,42 @@ mod tests {
       .unwrap();
     assert_eq!(n, 1, "快照包含全部数据");
     let _ = std::fs::remove_file(&tmp);
+  }
+
+  #[test]
+  fn moving_covers_preserves_other_libraries_editions_and_nomedia() {
+    let conn = open_db(":memory:").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("before");
+    let to = dir.path().join("after");
+    for path in [&from, &to] {
+      std::fs::create_dir(path).unwrap();
+      for file in ["abc.jpg", "def.png", "orphan.jpg", ".nomedia", "keep.txt"] {
+        std::fs::write(path.join(file), b"image").unwrap();
+      }
+    }
+    let old = from.join("abc.jpg").to_string_lossy().into_owned();
+    let new = to.join("abc.jpg").to_string_lossy().into_owned();
+    let edition = serde_json::json!([{"url":"https://example.com", "path":from.join("def.png")}]).to_string();
+    for library_id in ["one", "two"] {
+      let id = insert_book(&conn, library_id, "作者", "推理小说", "", "[]").unwrap();
+      set_book_library(&conn, id, library_id).unwrap();
+      update_book_cover(&conn, id, &old).unwrap();
+      insert_source(&conn, id, "clasp", "a", 0, None, None, None, Some(&old),
+        None, None, None, None, Some(&edition)).unwrap();
+    }
+    let tx = conn.unchecked_transaction().unwrap();
+    relocate_library_covers(&tx, "one", &from, &to).unwrap();
+    tx.commit().unwrap();
+    for (id, path) in [(1, new), (2, old)] {
+      assert_eq!(get_book_detail(&conn, id).unwrap().unwrap().cover_path.as_ref(), Some(&path));
+      assert_eq!(list_sources(&conn, id).unwrap()[0].cover_path.as_ref(), Some(&path));
+    }
+    assert_eq!(cleanup_unreferenced_covers(&conn, &to), 1);
+    assert!(!to.join("orphan.jpg").exists());
+    for name in ["abc.jpg", "def.png", ".nomedia", "keep.txt"] {
+      assert!(to.join(name).is_file());
+    }
   }
 
   /// 封面路径重定位：跨平台分隔符（Windows 反斜杠 / Unix 斜杠 / 裸文件名）

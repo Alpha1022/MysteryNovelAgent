@@ -56,7 +56,12 @@ fn proxy_setting_child() {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
       let mut request = [0; 4096];
-      socket.read(&mut request).unwrap();
+      let mut used = 0;
+      while !request[..used].ends_with(b"\r\n\r\n") {
+        let n = socket.read(&mut request[used..]).unwrap();
+        assert!(n > 0, "本地测试 HTTP 请求头不完整");
+        used += n;
+      }
       write!(
         socket,
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

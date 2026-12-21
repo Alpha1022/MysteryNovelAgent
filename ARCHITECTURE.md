@@ -158,9 +158,9 @@ EPUB（原文件只读）
  3. claspclub 建议搜索（逐候选尝试）
     ├ 多结果 → 交互菜单（选择/手动输入/合并本多选/取消）
     ├ 无结果 → 手动录入书名+作者（降级链）
-    └ 唯一 + batch → 自动静默（跳过全部确认）
+    └ 唯一 + batch → 跳过候选选择与编辑，非中文标题仍须确认
  4. 逐 clasp 条目调详情 API：summaryNoSpoiler / coverUrl / series{name,order} / editions[].doubanUrl（isPrimary 优先）
- 5. 系列继承：所有条目同名才沿用；卷号全部一致才沿用，冲突取首条（上下册合并本）
+ 5. 系列名与卷号都一致才继承。允许只有系列名。来源缺项、不同卷号或不同系列均留给用户填写。
  6. 书名规范化：繁→简（character_converter）；非中文标题必须人工确认（批量也不例外）
  7. 豆瓣链接 = 手动输入 + 版本表精准链接 + 封面 URL 推断（douban-{id}.jpg 正则）去重合并
  8. 逐豆瓣链接预爬：页面元数据（og:*/#info）、简介（§6）、短评（过滤 top5）
@@ -177,7 +177,7 @@ EPUB（原文件只读）
 GUI 把同一条流水线拆成**可打断的三段**，全部网络工作在 `prepare_import`，落盘在 `finalize_import`，数据库在 `persist_import`：
 
 ```text
-拖入/选书 → analyze_epub（静默匹配：唯一结果或繁简归一后精确同名才采用）
+拖入/选书 → analyze_epub（唯一结果或繁简归一后精确同名时预填）
         ↓
 搜索页（可改关键词/翻页/按序多选=合并本）
         ↓
@@ -195,7 +195,7 @@ commit_import（应用编辑 → finalize_import 落盘 → persist_import 入�
 **静默边界**（AGENTS.md 硬约束）：仅"批量 + 唯一结果"全静默；多结果、手动录入、合并本多选、**非中文书名确认**必须交互 —— GUI 上对应"唯一结果自动导入"开关。
 
 **元数据优先级**（爬取 > EPUB 原值，用户编辑最终生效）：
-- `analyze_epub`：静默匹配命中时直接返回爬取到的书名（繁→简）/作者 —— 前端预填与批量快速路径都用它；
+- `analyze_epub` 在匹配成功时返回候选书名（繁转简）与作者。前端的 `canAutoImport` 另外核对总结果数及原始标题和候选标题的语言。多结果中即使有精确同名项也要手选。
 - `prepare_import`：`crawled_title_author` 按 **clasp 详情 → 搜索条目 → 豆瓣页面** 回填书名（繁→简），作者取 clasp 来源并集（合并本顿号拼接）；确认弹窗中用户编辑在 `commit_import` 最终覆盖。
 
 ### 5.3 各阶段失败路径（降级链）
@@ -298,13 +298,15 @@ commit_import（应用编辑 → finalize_import 落盘 → persist_import 入�
 
 **暂停与续传**　`webdav/retry.rs` 对同一轮同步共享退避状态。遇到 429 或 503 后改为串行，每个请求最多重试两次，尊重 Retry-After。持续受限时停止发新请求。文件阶段失败则跳过删除和快照覆盖。下载快照失败或损坏时不删除本地多余文件。已启用 WebDAV 的书库在完整拉取后清扫无主封面，避免启动和退出时丢失未登记的进度。
 
-**推送**：变更的 EPUB 与封面逐个 PUT；云端多余文件 DELETE；数据库以 **`VACUUM INTO` 一致性快照**整份上传（保证库文件在写入中途不损坏；快照失败回退直读文件上传）。
+**目录容量**　`webdav/layout.rs` 对坚果云根目录、封面目录和保留的一级分目录分别检查原始 PROPFIND 响应数。计入目录和隐藏项，目标 700 项，返回达到 750 项、中途分页、重复文件或子目录读取失败时停止。已有路径不迁移，新增溢出文件使用 `mna-part-NNNN/`。哈希缓存和请求共用相对路径，本地和数据库仍只使用文件名。
 
-**拉取**：EPUB/封面覆盖下载、本地多余文件删除；**DB 快照按"远端目录实际存在的 EPUB 集合"过滤后整库覆盖目标书库**（`db::replace_library_from_remote`）—— 命中 `library_file` 整行覆盖、新文件并入、远端已无的删除；短评/来源随远端全量替换；**云端无快照时降级为按 EPUB 登记骨架行**（首次从纯文件目录恢复）。
+**推送**　`webdav/snapshot.rs` 在文件上传前以 `VACUUM INTO` 生成一致副本，仅保留当前书库数据，移除全局用量，重建封面引用，记录书籍与封面文件名清单，再整理副本。生成失败即停止。传输和清理成功后才上传快照。
+
+**拉取**　分目录书库必须有快照，旧平铺书库可以没有快照。若有快照，先下载到临时目录，核对可用的版本标识、大小、数据库完整性及文件名清单。快照损坏或清单缺项时，保留本地同名文件、数据库和多余文件。传输完成后，`db::replace_library_from_remote` 使用同一份快照，按 `library_file` 在目标书库内覆盖书籍、短评及来源，重定位主封面和版本封面。云端实际存在但未登记的文件按文件名补入书架。
 
 **书架顺序**　拉取按来源库的 COALESCE(shelf_order, id) 和 id 升序处理，旧版快照回退到 id。目标书库保留已有主键，按来源顺序重新分配参与同步的书籍在本机的排序位置。新增书籍按自增 ID 排在末尾。没有快照时按文件名顺序登记新书。
 
-**其他**：PROPFIND 跳过目录条目；covers 目录写 `.nomedia`（Android 防相册收录）；进度经 `task-progress`（phase 前缀 `webdav-`）实时推送 + `SyncTaskRegistry` 支持打断；URL 路径段 percent-encode。
+**进度与路径**　封面目录保留 `.nomedia`。进度经 `task-progress` 事件推送，`SyncTaskRegistry` 支持中断。URL 逐段编码。
 
 **为什么是整库覆盖而不是双向增量同步**：个人书库的设备拓扑通常是"一台主力机 + 临时设备"，整库语义简单、无冲突解决；避免了三态合并的复杂度与数据丢失风险（取舍明确）。
 
@@ -317,7 +319,7 @@ commit_import（应用编辑 → finalize_import 落盘 → persist_import 入�
 
 ### 14.1 命令层（src-tauri/src/commands.rs，3514 行，全部 #[tauri::command]）
 
-分组速览：查询（`get_books`/`get_book_detail`/`get_comments`/`get_config`/`get_settings`/`llm_status`）、导入（`analyze_epub`/`search_clasp`/`import_epub`/`prepare_import`/`commit_import`/`set_pending_cover`/`discard_import`/`cancel_task`/`collect_epubs`/`save_dropped_file`/`debug_log`）、书籍维护（`delete_book`/`update_book_meta`/`upload_cover`/`set_book_status`/`save_book_review`/`reset_book_tags`/`reset_book_series`）、来源管理（`list_sources`/`add_clasp_sources`/`add_douban_sources`/`save_source_order`/`delete_source`/`clear_sources`/`refresh_source_comments`/`refresh_source_meta`/`set_source_as_cover`/`set_source_as_description`/`merge_source_descriptions`）、阅读（`get_reader_content`/`open_book_file`）、封面（`fetch_cover_image`/`read_cover_file`/`fetch_epub_cover`）、AI（`llm_chat`/`chatbot_chat`/`translate_text`）、WebDav 四命令、书库 CRUD 五命令、移动端文件浏览器（`is_mobile`/`fs_roots`/`list_fs_dir`/`create_fs_dir`）、`write_text_file`/`read_text_file`。
+分组速览：查询（`get_books`/`get_book_detail`/`get_comments`/`get_config`/`get_settings`/`llm_status`）、导入（`analyze_epub`/`search_clasp`/`import_epub`/`prepare_import`/`commit_import`/`set_pending_cover`/`discard_import`/`cancel_task`/`collect_epubs`/`save_dropped_file`/`debug_log`）、书籍维护（`delete_book`/`update_book_meta`/`upload_cover`/`set_book_status`/`save_book_review`/`reset_book_tags`/`reset_book_series`）、来源管理（`list_sources`/`add_clasp_sources`/`add_douban_sources`/`save_source_order`/`delete_source`/`clear_sources`/`refresh_source_comments`/`refresh_source_meta`/`set_source_as_author`/`set_source_as_cover`/`set_source_as_description`/`merge_source_descriptions`）、阅读（`get_reader_content`/`open_book_file`）、封面（`fetch_cover_image`/`read_cover_file`/`fetch_epub_cover`）、AI（`llm_chat`/`chatbot_chat`/`translate_text`）、WebDav 四命令、书库 CRUD 五命令、移动端文件浏览器（`is_mobile`/`fs_roots`/`list_fs_dir`/`create_fs_dir`）、`write_text_file`/`read_text_file`。
 
 逐命令交互/降级细节：
 
@@ -370,7 +372,7 @@ commit_import（应用编辑 → finalize_import 落盘 → persist_import 入�
 
 **书虫 Chatbot**：回复经轻量 Markdown 渲染（`utils/markdown.ts`，先转义再转换防注入）；assistant 消息携带工具调用轨迹（可折叠查看实参与结果摘要）；多会话管理（localStorage `mna-chat-sessions`），会话可导出/导入完整上下文 JSON。
 
-**来源管理弹窗**（`SourcesModal`）：逐条展示 clasp 来源的系列信息（导入与"更新数据"时爬取，打开页面不回拉）；工具栏「重设系列」（按来源继承规则）「重设标签」；版本封面切换（editions JSON）、设为封面/设为简介、按来源重抓短评。
+**来源管理弹窗**　`SourcesModal` 可以逐条获取资料，或经 `sourceRefresh.ts` 顺序刷新本书全部 claspclub 和豆瓣来源。每个来源单独提交，失败保留旧数据，空短评不替换已有内容。支持按来源采用作者、封面和简介，另可重设标签和系列。`ingestion/edit.rs` 统一处理书库副本和元数据，按 `library_id` 找到书库，内容未变时避免重写 EPUB。无卷号文件使用 `[系列拼音]` 前缀。
 
 ### 14.3 拖拽导入（HTML5 通道）
 
@@ -517,7 +519,7 @@ model = "deepseek-chat"; input_per_m = 2.0; output_per_m = 8.0
 - `build-windows`（windows-latest）：NSIS 安装包；
 - `build-linux`（ubuntu-24.04）：webkit2gtk-4.1 依赖 + **deb/AppImage**（`APPIMAGE_EXTRACT_AND_RUN=1` 免 FUSE）；
 - `build-android`（ubuntu-latest）：runner 自带 Android SDK，补装 SDK 36/NDK 26 + JDK 17，`cargo tauri android build --apk --target aarch64 --target armv7` → 通用 APK；**签名**：gen/android 的 gradle 读环境变量 `KEYSTORE_FILE/KEYSTORE_PASSWORD/KEY_ALIAS/KEY_PASSWORD`，CI 从 Secrets `KEYSTORE_BASE64`（解码为文件）等四项注入 —— 构建前 keytool 预检口令与别名（快速失败，不等全量编译后签名才炸），缺 Secrets 时明确报错；
-- `build-macos`（macos-latest，arm64）：`--target universal-apple-darwin` DMG（tauri 双架构 lipo 合并）；
-- `build-ios`（macos-latest）依次检查 iOS 真机（`aarch64-apple-ios`）和模拟器（`aarch64-apple-ios-sim`）。两次 Cargo 构建分步运行，避免 Tauri 插件并发重建同一份 `.tauri/tauri-api`。此任务仅编译 Rust，真机分发仍需 Apple 开发者证书和 Xcode 归档签名。
-- `publish` 等待五个平台成功，汇总安装包后运行 `gh release create`。只在推送 `v主版本.次版本.修订号` 格式的标签时触发。仅推送 `main` 会更新源码。
-- 共性：tauri-cli 走 taiki-e/install-action 预编译（失败回退源码）、swatinem/rust-cache 缓存 Rust、setup-node 缓存 npm、并发去重（cancel-in-progress）；**gen/android 入库**（Manifest 权限/Kotlin 插件/签名配置，`gradlew` 在 git index 标记 755 —— Windows 提交默认丢执行位）。私有仓库注意 macOS runner 按 10 倍计费分钟数。
+- `build-macos-arch` 分别为 arm64 与 x86_64 编译并上传临时二进制。`build-macos` 使用 `lipo` 合并，再由 `cargo tauri bundle` 生成通用 DMG。打包前后均验证两种架构。
+- `build-ios` 在独立的 macOS 运行器上并行检查真机和模拟器目标，隔离插件生成目录。仅编译 Rust，真机安装仍需开发者证书和 Xcode 签名。
+- `publish` 等待五个平台通过，校验 `dist-*` 中 5 个预期安装包后创建 Release。仅推送 `v主版本.次版本.修订号` 格式的标签触发发布。普通 `main` 推送不触发工作流。
+- `.github/actions/setup-tauri` 优先安装指定版本的预编译 CLI。不同标签不能相互复用独立缓存，默认分支提供可选的手动预热入口。Rust 缓存仅在默认分支写入。预热使用一次性 Android 测试密钥，不接触正式密钥或发布产物。

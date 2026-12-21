@@ -106,7 +106,7 @@ pub fn run() {
   #[cfg(desktop)]
   init_logging();
 
-  tauri::Builder::default()
+  let app = tauri::Builder::default()
     .plugin(tauri_plugin_opener::init())
     .plugin(tauri_plugin_dialog::init())
     .plugin(storage_permission::init())
@@ -185,6 +185,7 @@ pub fn run() {
       commands::clear_sources,
       commands::refresh_source_comments,
       commands::refresh_source_meta,
+      commands::set_source_as_author,
       commands::reset_book_tags,
       commands::reset_book_series,
       commands::set_source_as_cover,
@@ -228,21 +229,27 @@ pub fn run() {
       commands::write_text_file,
       commands::read_text_file,
     ])
-    .build(tauri::generate_context!())
-    .expect("error while building tauri application")
-    .run(|_app_handle, event| {
-      // 退出时再清扫一次无主封面（覆盖运行期间产生的孤儿文件）
-      if let tauri::RunEvent::Exit = event {
-        // 退出清扫（独立连接，避免与 managed 状态的生命周期纠缠）
-        let cfg = mystery_novel_agent::config::AppConfig::load();
-        let dir = cfg.covers_dir().ok();
-        let db_path = cfg.database_file();
-        if let (Some(dir), Some(conn)) = (
-          dir,
-          mystery_novel_agent::db::open_db(&db_path.to_string_lossy()).ok(),
-        ) {
-          commands::cleanup_covers_dir(&conn, &dir);
-        }
+    .build(tauri::generate_context!());
+  let app = match app {
+    Ok(app) => app,
+    Err(e) => {
+      tracing::error!("应用初始化失败: {e}");
+      return;
+    }
+  };
+  app.run(|_app_handle, event| {
+    // 退出时再清扫一次无主封面（覆盖运行期间产生的孤儿文件）
+    if let tauri::RunEvent::Exit = event {
+      // 退出清扫（独立连接，避免与 managed 状态的生命周期纠缠）
+      let cfg = mystery_novel_agent::config::AppConfig::load();
+      let dir = cfg.covers_dir().ok();
+      let db_path = cfg.database_file();
+      if let (Some(dir), Some(conn)) = (
+        dir,
+        mystery_novel_agent::db::open_db(&db_path.to_string_lossy()).ok(),
+      ) {
+        commands::cleanup_covers_dir(&conn, &dir);
       }
-    });
+    }
+  });
 }

@@ -1,0 +1,23 @@
+name: 安装 Tauri CLI
+description: 固定版本，优先使用预编译工具
+inputs:
+  version:
+    description: tauri-cli 的精确版本
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: taiki-e/install-action@v2
+      with:
+        tool: tauri-cli@${{ inputs.version }}
+      continue-on-error: true
+    - name: 检查版本，下载失败时回退到源码
+      shell: bash
+      env:
+        CLI_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if ! command -v cargo-tauri >/dev/null || [[ "$(cargo tauri --version | tr -d '\r')" != *" $CLI_VERSION" ]]; then
+          cargo install --locked tauri-cli --version "=$CLI_VERSION"
+        fi
+        cargo tauri --version

@@ -12,7 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 struct MockDav {
   files: HashMap<String, Vec<u8>>,
   version: usize,
-  fail_get: bool,
+  fail_file_get: bool,
   omit_put_etag: bool,
   busy_gets: usize,
   busy_status: u16,
@@ -41,6 +41,11 @@ impl MockDav {
           return (404, vec![]);
         }
         let mut xml = String::from(r#"<D:multistatus xmlns:D="DAV:">"#);
+        for dir in &self.mkcols {
+          if dir.rsplit_once('/').is_some_and(|(parent, _)| parent == path) {
+            xml += &format!("<D:response><D:href>{dir}/</D:href><D:collection/></D:response>");
+          }
+        }
         for (file, data) in &self.files {
           if file.rsplit_once('/').unwrap().0 != path {
             continue;
@@ -62,7 +67,7 @@ impl MockDav {
           self.busy_gets -= 1;
           return (self.busy_status, vec![]);
         }
-        if self.fail_get {
+        if self.fail_file_get && !path.ends_with(".db") {
           return (500, vec![]);
         }
         (200, self.files[path].clone())
@@ -223,13 +228,13 @@ async fn same_length_changes_sync_both_ways_and_verified_matches_are_skipped() {
   assert_eq!((report.cache_hits, report.manifest_hits, report.failed), (1, 1, 0));
   {
     let mut dav = server.lock().unwrap();
-    assert_eq!(dav.gets, [manifest, jpg, snapshot]);
+    assert_eq!(dav.gets, [snapshot, manifest, jpg]);
     assert!(dav.puts.is_empty(), "拉取不能写入云端");
     dav.gets.clear();
   }
   let report = pull_library(&cold, &ctx, &cancel, |_| {}).await.unwrap();
   assert_eq!((report.cache_hits, report.manifest_hits), (1, 0));
-  assert_eq!(server.lock().unwrap().gets, [jpg, snapshot]);
+  assert_eq!(server.lock().unwrap().gets, [snapshot, jpg]);
 
   // 损坏的清单降级到一次 GET，不能把相同长度当作相同内容。
   let original = {
@@ -285,14 +290,14 @@ async fn same_length_changes_sync_both_ways_and_verified_matches_are_skipped() {
   assert_eq!(std::fs::read(&cover).unwrap(), b"cover3");
   {
     let mut dav = server.lock().unwrap();
-    assert_eq!(dav.gets.pop().as_deref(), Some(snapshot));
+    assert_eq!(dav.gets.remove(0), snapshot);
     dav.gets.sort();
     assert_eq!(dav.gets, [jpg, manifest, epub]); // 文件并行传输，校验后不重复 GET
     dav.gets.clear();
   }
   let report = pull_library(&cfg, &ctx, &cancel, |_| {}).await.unwrap();
   assert_eq!((report.downloaded, report.skipped, report.cache_hits), (1, 1, 1));
-  assert_eq!(server.lock().unwrap().gets, [jpg, snapshot]);
+  assert_eq!(server.lock().unwrap().gets, [snapshot, jpg]);
 
   std::fs::write(&book, b"book4").unwrap();
   let report = pull_library(&cfg, &ctx, &cancel, |_| {}).await.unwrap();
@@ -303,7 +308,7 @@ async fn same_length_changes_sync_both_ways_and_verified_matches_are_skipped() {
   std::fs::write(&local_only, b"keep").unwrap();
   {
     let mut dav = server.lock().unwrap();
-    dav.fail_get = true;
+    dav.fail_file_get = true;
     dav.version += 1;
     dav.puts.clear();
   }
@@ -315,15 +320,32 @@ async fn same_length_changes_sync_both_ways_and_verified_matches_are_skipped() {
   let report = push_library(&cfg, &ctx, &cancel, |_| {}).await.unwrap();
   assert_eq!((report.failed, report.skipped, report.uploaded), (2, 0, 0));
   assert!(server.lock().unwrap().puts.is_empty());
-  // 文件已校验，但快照损坏，不能执行本地删除或降级为无快照书库。
+  // 快照被其他设备更新或损坏时，连同名文件也不应覆盖。
   {
     let mut dav = server.lock().unwrap();
-    dav.fail_get = false;
+    dav.fail_file_get = false;
+    dav.gets.clear();
+  }
+  std::fs::write(&book, b"local").unwrap();
+  let changed = pull_library(&cfg, &ctx, &cancel, |p| {
+    if p.current == 0 {
+      server.lock().unwrap().version += 1;
+    }
+  }).await.unwrap();
+  assert_eq!(changed.failed, 1);
+  assert!(changed.errors[0].contains("版本已变更"));
+  assert_eq!(std::fs::read(&book).unwrap(), b"local");
+  {
+    let mut dav = server.lock().unwrap();
+    assert_eq!(dav.gets, [snapshot]);
+    dav.gets.clear();
     dav.files.insert(snapshot.into(), b"not a database".to_vec());
   }
   std::fs::write(&local_only, b"keep").unwrap();
   let report = pull_library(&cfg, &ctx, &cancel, |_| {}).await.unwrap();
   assert_eq!((report.failed, report.deleted, report.books_imported), (1, 0, 0));
+  assert_eq!(std::fs::read(&book).unwrap(), b"local");
+  assert_eq!(server.lock().unwrap().gets, [snapshot]);
   assert_eq!(std::fs::read(&local_only).unwrap(), b"keep");
   assert!(report.errors[0].contains("mystery_novel.db"));
   std::fs::remove_file(&local_only).unwrap();
@@ -332,7 +354,7 @@ async fn same_length_changes_sync_both_ways_and_verified_matches_are_skipped() {
   {
     let mut dav = server.lock().unwrap();
     dav.missing_dirs = true;
-    dav.fail_get = false;
+    dav.fail_file_get = false;
     dav.files.clear();
   }
   mystery_novel_agent::webdav::test_connection(&cfg, ctx.name).await.unwrap();
@@ -436,5 +458,102 @@ async fn same_length_changes_sync_both_ways_and_verified_matches_are_skipped() {
   let cancelled = SyncCancel::new();
   cancelled.cancel();
   assert!(push_library(&cfg, &ctx, &cancelled, |_| {}).await.is_err());
+  sharded_library_round_trip(&cfg, &server).await;
   task.abort();
+}
+
+// 与上面的测试共享回环服务和进程级临时数据目录。保留分目录会让代理端点启用同样的容量限制。
+async fn sharded_library_round_trip(cfg: &WebDavConfig, server: &Mutex<MockDav>) {
+  let dir = tempfile::tempdir().unwrap();
+  let ctx = LibrarySyncCtx {
+    library_id: "large",
+    name: "large",
+    library_dir: dir.path(),
+    covers_dir: dir.path().join("covers"),
+    default_tags: &[],
+  };
+  let cancel = SyncCancel::new();
+  {
+    let mut dav = server.lock().unwrap();
+    *dav = MockDav::default();
+    dav.mkcols.extend(["/large/mna-part-0001".into(), "/large/covers/mna-part-0001".into()]);
+    for n in 0..699 {
+      dav.mkcols.push(format!("/large/covers/other-{n}"));
+    }
+  }
+  std::fs::create_dir(&ctx.covers_dir).unwrap();
+  std::fs::write(ctx.covers_dir.join("one.jpg"), b"cover").unwrap();
+  std::fs::write(dir.path().join(".mna-write-test"), b"untouched").unwrap();
+  for i in 0..761 {
+    std::fs::write(dir.path().join(format!("book {i:04}.epub")), i.to_string()).unwrap();
+  }
+  let check = |p: mystery_novel_agent::webdav::SyncProgress| assert!(p.current <= p.total);
+  let pushed = push_library(cfg, &ctx, &cancel, check).await.unwrap();
+  assert_eq!((pushed.failed, pushed.total), (0, 761), "{:?}", pushed.errors);
+  let last = "/large/mna-part-0001/book%200760.epub";
+  {
+    let mut dav = server.lock().unwrap();
+    assert_eq!(dav.files[last], b"760");
+    assert_eq!(dav.files["/large/covers/mna-part-0001/one.jpg"], b"cover");
+    assert!(dav.files.keys().filter(|k| k.matches('/').count() == 2).count() < 750);
+    dav.gets.clear();
+    dav.puts.clear();
+  }
+  let path = dir.path().join("book 0760.epub");
+  std::fs::write(&path, b"bad").unwrap();
+  let pulled = pull_library(cfg, &ctx, &cancel, check).await.unwrap();
+  assert_eq!((pulled.failed, pulled.total, pulled.skipped), (0, 761, 760));
+  assert_eq!(std::fs::read(&path).unwrap(), b"760");
+  assert_eq!(std::fs::read(dir.path().join(".mna-write-test")).unwrap(), b"untouched");
+  assert!(!dir.path().join("mna-part-0001").exists());
+
+  let local_only = dir.path().join("must-survive.epub");
+  std::fs::write(&local_only, b"local").unwrap();
+  {
+    let mut dav = server.lock().unwrap();
+    dav.gets.clear();
+    for i in 0..50 {
+      dav.mkcols.push(format!("/large/covers/extra-{i}"));
+    }
+  }
+  let blocked = pull_library(cfg, &ctx, &cancel, check).await.unwrap_err();
+  assert!(blocked.to_string().contains("750"));
+  assert!(push_library(cfg, &ctx, &cancel, check).await.is_err());
+  assert!(local_only.is_file());
+  {
+    let mut dav = server.lock().unwrap();
+    assert!(dav.gets.is_empty() && dav.puts.is_empty());
+    dav.mkcols.retain(|d| !d.contains("extra-"));
+    dav.files.insert("/large/book%200760.epub".into(), b"duplicate".to_vec());
+  }
+  assert!(pull_library(cfg, &ctx, &cancel, check).await.is_err());
+  assert!(local_only.is_file());
+  let db = "/large/mystery_novel.db";
+  let saved = {
+    let mut dav = server.lock().unwrap();
+    dav.files.remove("/large/book%200760.epub");
+    dav.files.remove(db).unwrap()
+  };
+  let interrupted = pull_library(cfg, &ctx, &cancel, check).await.unwrap_err();
+  assert!(interrupted.to_string().contains("快照"));
+  assert!(local_only.is_file());
+  {
+    let mut dav = server.lock().unwrap();
+    dav.files.insert(db.into(), saved);
+    dav.mkcols.retain(|d| d != "/large/mna-part-0001");
+  }
+  // 服务端漏掉整个子目录时，列表本身仍是合法 XML，必须再核对快照中的清单。
+  let root_book = dir.path().join("book 0000.epub");
+  std::fs::write(&root_book, b"local copy").unwrap();
+  let partial = pull_library(cfg, &ctx, &cancel, check).await.unwrap();
+  assert_eq!((partial.failed, partial.deleted), (1, 0));
+  assert!(partial.errors[0].contains("缺少快照记录的文件"));
+  assert_eq!(std::fs::read(&root_book).unwrap(), b"local copy");
+  assert_eq!(server.lock().unwrap().gets, [db]);
+  assert!(local_only.is_file() && path.is_file());
+  server.lock().unwrap().mkcols.push("/large/mna-part-0001".into());
+  std::fs::remove_file(&path).unwrap();
+  let result = push_library(cfg, &ctx, &cancel, check).await.unwrap();
+  assert_eq!(result.failed, 0);
+  assert!(!server.lock().unwrap().files.contains_key(last));
 }

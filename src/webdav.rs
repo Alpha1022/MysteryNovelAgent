@@ -3,6 +3,7 @@
 //! 远端布局：`{url}/{remote_dir}/{书库名}/`
 //! - `*.epub`：书籍文件
 //! - `covers/`：封面缓存（文件名为内容哈希，跨设备天然一致）
+//! - 坚果云根目录与封面目录分别按需使用 `mna-part-NNNN/`，本地保持平铺
 //! - `mystery_novel.db`：数据库快照（推送时以 VACUUM INTO 生成一致性快照上传）
 //! - `mystery_novel.hashes.v1.json`：可重建的远端版本与 SHA-256 对照表
 //!
@@ -25,10 +26,14 @@ use std::io::Write;
 use tracing::{info, warn};
 
 use crate::config::WebDavConfig;
+use crate::db::is_cover_name;
 
+mod layout;
 mod manifest;
 mod retry;
+mod snapshot;
 use manifest::{HashManifest, MANIFEST_NAME};
+use layout::{Listing, file_key};
 
 /// 远端数据库快照文件名（与本地 `AppConfig::database_file` 文件名一致）
 const DB_FILE_NAME: &str = "mystery_novel.db";
@@ -151,6 +156,7 @@ pub fn ensure_ctx(
 struct RemoteFile {
   size: Option<u64>,
   etag: Option<String>,
+  part: Option<String>,
 }
 
 /// 仅在坚果云官方 HTTPS 端点兼容其未加引号的版本号，其他站点仍要求标准强 ETag。
@@ -358,7 +364,7 @@ impl DavClient {
   }
 
   /// 区分目录不存在和已有空目录，已存在时省去逐级 MKCOL。
-  async fn list_dir(&self, url: &str) -> anyhow::Result<Option<HashMap<String, RemoteFile>>> {
+  async fn list_dir(&self, url: &str) -> anyhow::Result<Option<Listing>> {
     let req = self
       .req(dav_method("PROPFIND")?, url)
       .header("Depth", "1")
@@ -375,13 +381,26 @@ impl DavClient {
     if !status.is_success() {
       return Err(anyhow!("读取远程目录失败: HTTP {status}（401/403 请检查账号密码）"));
     }
+    if status == StatusCode::PARTIAL_CONTENT || resp.headers().get_all(reqwest::header::LINK)
+      .iter().filter_map(|v| v.to_str().ok()).any(|s| {
+        let link = s.to_ascii_lowercase();
+        link.contains("rel=\"next\"") || link.contains("rel=next")
+      })
+    {
+      anyhow::bail!("云端只返回了部分目录，已停止同步以保护书库");
+    }
     let format = EtagFormat::for_url(resp.url());
+    let limited = [resp.url().host_str(), reqwest::Url::parse(url)?.host_str()]
+      .into_iter().flatten().any(|h| h.trim_end_matches('.') == "dav.jianguoyun.com");
     let text = resp.text().await?;
-    parse_propfind(&text, format).map(Some)
+    let mut listing = parse_propfind(&text, format)?;
+    listing.limited |= limited;
+    listing.check_count()?;
+    Ok(Some(listing))
   }
 
   /// 并行读取两个独立目录。拉取绝不创建远端目录。
-  async fn list_library(&self, create: bool) -> anyhow::Result<(RemoteFiles, RemoteFiles)> {
+  async fn list_library(&self, create: bool) -> anyhow::Result<(Listing, Listing)> {
     let covers_url = format!("{}/{}", self.base, COVERS_DIR);
     let (mut root, mut covers) = tokio::join!(self.list_dir(&self.base), self.list_dir(&covers_url));
     if create && matches!(root, Ok(None)) {
@@ -390,8 +409,15 @@ impl DavClient {
       // 部分服务器在父目录不存在时对子目录返回 409。
       covers = self.list_dir(&covers_url).await;
     }
-    let root = root?.context("云端书库目录不存在，请先推送书库或检查目录设置")?;
+    let mut root = root?.context("云端书库目录不存在，请先推送书库或检查目录设置")?;
     let mut covers = covers?;
+    if root.dirs.contains(COVERS_DIR) && covers.is_none() {
+      anyhow::bail!("远端封面目录暂时无法读取，请稍后重新同步");
+    }
+    root.expand(self, &self.base, false).await?;
+    if create {
+      root.check_room(false)?;
+    }
     if create && covers.is_none() {
       self.ensure_subdir(COVERS_DIR).await?;
       covers = self.list_dir(&covers_url).await?;
@@ -399,17 +425,26 @@ impl DavClient {
         anyhow::bail!("云端封面目录创建失败");
       }
     }
-    Ok((root, covers.unwrap_or_default()))
+    let mut covers = covers.unwrap_or_default();
+    covers.expand(self, &covers_url, true).await?;
+    Ok((root, covers))
   }
 
-  /// GET 下载远端文件
-  async fn download(&self, url: &str) -> anyhow::Result<Vec<u8>> {
-    let resp = self.send(self.req(Method::GET, url)).await?;
-    let status = resp.status();
-    if !status.is_success() {
-      return Err(anyhow!("HTTP {status}"));
+  /// 列目录后若数据库已经被其他设备更新，取消这轮拉取，避免混用两个版本。
+  async fn fetch_snapshot(
+    &self, file: &RemoteFile, books: &HashSet<String>, covers: &Listing,
+  ) -> anyhow::Result<snapshot::Verified> {
+    let url = format!("{}/{DB_FILE_NAME}", self.base);
+    let resp = self.send(self.req(Method::GET, &url)).await?;
+    anyhow::ensure!(resp.status() == StatusCode::OK, "HTTP {}", resp.status());
+    if let (Some(expected), Some(actual)) = (&file.etag, response_etag(&resp)) {
+      anyhow::ensure!(*expected == actual, "云端快照版本已变更，请重新同步");
     }
-    Ok(resp.bytes().await?.to_vec())
+    let bytes = resp.bytes().await?;
+    anyhow::ensure!(file.size.is_none_or(|size| size == bytes.len() as u64),
+      "云端快照大小已变更或下载不完整，请重新同步");
+    self.cancel.check()?;
+    snapshot::Verified::stage(&bytes, books, covers)
   }
 
   /// PUT 返回的强 ETag 只与本次实际上传的字节关联。
@@ -554,9 +589,8 @@ struct FileJob {
 
 impl FileJob {
   fn new(name: &str, path: PathBuf, remote: Option<&RemoteFile>, cover: bool) -> Self {
-    let prefix = if cover { "covers/" } else { "" };
     Self {
-      key: format!("{prefix}{}", encode_seg(name)),
+      key: file_key(name, cover, remote.and_then(|f| f.part.as_deref())),
       name: name.into(),
       path,
       remote: remote.cloned(),
@@ -786,24 +820,32 @@ fn encode_seg(s: &str) -> String {
 
 /// 读取 PROPFIND 的文件名、可选长度和强 ETag。服务器可使用任意命名空间前缀。
 /// 目录结果会参与删除决策，遇到不完整的列表不能把已读部分当作完整书库。
-fn parse_propfind(xml: &str, format: EtagFormat) -> anyhow::Result<RemoteFiles> {
+fn parse_propfind(xml: &str, format: EtagFormat) -> anyhow::Result<Listing> {
   use quick_xml::events::Event;
 
   #[derive(Default)]
   struct Entry {
     href: Option<String>,
     directory: bool,
+    has_success: bool,
+    has_failure: bool,
     file: RemoteFile,
   }
 
   let mut reader = quick_xml::Reader::from_str(xml);
-  let mut files = HashMap::new();
+  let mut listing = Listing::new(format == EtagFormat::Jianguoyun);
   let mut entry = None;
   let mut complete = false;
   loop {
     match reader.read_event()? {
       Event::Start(e) if e.local_name().as_ref() == b"response" => {
+        anyhow::ensure!(entry.is_none(), "WebDAV 目录响应存在嵌套条目");
+        listing.count += 1;
+        listing.check_count()?;
         entry = Some(Entry::default());
+      }
+      Event::Empty(e) if e.local_name().as_ref() == b"response" => {
+        anyhow::bail!("WebDAV 目录包含空条目，已停止同步");
       }
       Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"collection" => {
         if let Some(ref mut item) = entry {
@@ -824,24 +866,41 @@ fn parse_propfind(xml: &str, format: EtagFormat) -> anyhow::Result<RemoteFiles> 
             let text = reader.read_text(e.name())?;
             item.file.etag = format.parse(&quick_xml::escape::unescape(&text.decode()?)?);
           }
+          b"status" => {
+            let text = reader.read_text(e.name())?;
+            let code = text.decode()?.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok())
+              .context("WebDAV 目录条目状态无效")?;
+            if (200..300).contains(&code) {
+              item.has_success = true;
+            } else if code == 404 {
+              // 可选属性（例如 getetag）可以不存在，但不能整条资源都失败。
+              item.has_failure = true;
+            } else {
+              anyhow::bail!("WebDAV 目录有不可读的条目（HTTP {code}），已停止同步");
+            }
+          }
           _ => {}
         }
       }
       Event::End(e) if e.local_name().as_ref() == b"response" => {
         let item = entry.take().context("WebDav 目录响应格式错误")?;
-        if item.directory {
-          continue;
-        }
+        anyhow::ensure!(!item.has_failure || item.has_success, "WebDAV 目录条目已失效，请重新同步");
         let href = item.href.context("WebDav 目录条目缺少 href")?;
-        let raw = href.rsplit('/').next().unwrap_or_default();
+        anyhow::ensure!(!href.is_empty(), "WebDAV 目录条目路径为空");
+        let raw = href.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
         if raw.is_empty() {
           continue;
         }
         let name = percent_encoding::percent_decode_str(raw).decode_utf8()?.into_owned();
-        if name == "." || name == ".." || name.contains(['/', '\\', ':', '\0']) {
+        if name.ends_with(['.', ' ']) || name.contains(['/', '\\', ':', '\0']) {
           anyhow::bail!("WebDav 目录包含无效的文件名");
         }
-        files.insert(name, item.file);
+        if item.directory || href.ends_with('/') {
+          listing.dirs.insert(name);
+        } else {
+          anyhow::ensure!(listing.files.insert(name.clone(), item.file).is_none(),
+            "WebDAV 目录包含重复文件 {name}，已停止同步");
+        }
       }
       Event::End(e) if e.local_name().as_ref() == b"multistatus" => complete = true,
       Event::Empty(e) if e.local_name().as_ref() == b"multistatus" => complete = true,
@@ -852,7 +911,7 @@ fn parse_propfind(xml: &str, format: EtagFormat) -> anyhow::Result<RemoteFiles> 
   if !complete || entry.is_some() {
     anyhow::bail!("WebDav 目录响应不完整");
   }
-  Ok(files)
+  Ok(listing)
 }
 
 /// 测试连接：创建远程目录（含书库名子目录）并列取内容
@@ -890,7 +949,25 @@ fn epub_title_author(path: &Path) -> (String, String) {
   }
 }
 
-/// 将下载的 EPUB 登记入数据库（云端无数据库快照时的兜底；幂等）
+/// 快照可能不存在，也可能漏掉用户直接放入目录的 EPUB。仅补登记缺少的文件。
+fn register_missing(
+  conn: &Connection, ctx: &LibrarySyncCtx<'_>, remote_files: &HashSet<String>, cancel: &SyncCancel,
+) -> anyhow::Result<usize> {
+  let tx = conn.unchecked_transaction()?;
+  let known = tx.prepare(
+    "SELECT library_file FROM books WHERE library_id = ?1 AND library_file IS NOT NULL",
+  )?.query_map([ctx.library_id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
+  let mut missing: Vec<_> = remote_files.difference(&known).collect();
+  missing.sort_unstable();
+  for name in &missing {
+    cancel.check()?;
+    register_downloaded_epub(&tx, ctx.library_id, name, &ctx.library_dir.join(name), ctx.default_tags)
+      .with_context(|| format!("{name} 登记失败"))?;
+  }
+  tx.commit()?;
+  Ok(missing.len())
+}
+
 fn register_downloaded_epub(
   conn: &Connection,
   library_id: &str,
@@ -898,16 +975,6 @@ fn register_downloaded_epub(
   path: &Path,
   default_tags: &[String],
 ) -> anyhow::Result<()> {
-  let exists = conn
-    .query_row(
-      "SELECT 1 FROM books WHERE library_file = ?1 AND library_id = ?2 LIMIT 1",
-      rusqlite::params![library_file, library_id],
-      |_| Ok(()),
-    )
-    .is_ok();
-  if exists {
-    return Ok(());
-  }
   let (title, author) = epub_title_author(path);
   let title = crate::utils::to_simplified(&title);
   let author = crate::utils::to_simplified(&author);
@@ -916,7 +983,7 @@ fn register_downloaded_epub(
     .map(|t| t.trim().to_string())
     .filter(|t| !t.is_empty())
     .collect();
-  if tags.is_empty() {
+  if !tags.iter().any(|tag| tag == "推理小说") {
     tags.push("推理小说".to_string());
   }
   let book_id = crate::db::insert_book(conn, &title, &author, &crate::utils::join_tags(&tags), "", "[]")?;
@@ -940,14 +1007,15 @@ fn with_local_db<T>(f: impl FnOnce(&Connection) -> anyhow::Result<T>) -> anyhow:
 /// 读目录可能成功而写文件失败（EPUB/封面逐个下载失败但数据库正常——
 /// 数据库走应用私有 cache 目录）。下载前预检可立即给出可操作的错误。
 fn ensure_dir_writable(dir: &Path) -> anyhow::Result<()> {
-  let test = dir.join(".mna-write-test");
-  std::fs::write(&test, b"x").map_err(|e| {
+  tempfile::Builder::new().prefix(".mna-write-").tempfile_in(dir).and_then(|mut file| {
+    file.write_all(b"x")?;
+    file.close()
+  }).map_err(|e| {
     anyhow!(
       "书库目录不可写: {}（{e}）\n请在系统设置中授予「所有文件访问」权限，或将书库目录设为应用私有目录",
       dir.display()
     )
   })?;
-  let _ = std::fs::remove_file(&test);
   Ok(())
 }
 
@@ -959,9 +1027,6 @@ fn collect_local_epubs(dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
   {
     let entry = entry?;
     let p = entry.path();
-    if !p.is_file() {
-      continue;
-    }
     let is_epub = p
       .extension()
       .and_then(|e| e.to_str())
@@ -970,65 +1035,60 @@ fn collect_local_epubs(dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
     if !is_epub {
       continue;
     }
-    let name = p
-      .file_name()
-      .map(|s| s.to_string_lossy().into_owned())
-      .unwrap_or_default();
-    if !name.is_empty() {
-      out.push((name, p));
-    }
+    anyhow::ensure!(entry.file_type()?.is_file(), "书库存在链接或非常规 EPUB：{}", p.display());
+    let name = entry.file_name().into_string().map_err(|_| anyhow!("书库文件名不是有效的 UTF-8"))?;
+    out.push((name, p));
   }
   out.sort_by(|a, b| a.0.cmp(&b.0));
   Ok(out)
 }
 
 /// 列取本地封面缓存目录中的文件（跳过 .nomedia 等点文件）
-fn collect_local_covers(dir: &Path) -> Vec<(String, PathBuf)> {
+fn collect_local_covers(dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
   let mut out = Vec::new();
-  let Ok(entries) = std::fs::read_dir(dir) else {
-    return out;
-  };
-  for entry in entries.flatten() {
+  let entries = std::fs::read_dir(dir).with_context(|| format!("读取本地封面目录失败: {}", dir.display()))?;
+  for entry in entries {
+    let entry = entry?;
     let p = entry.path();
-    if !p.is_file() {
+    let name = entry.file_name().into_string().map_err(|_| anyhow!("封面文件名不是有效的 UTF-8"))?;
+    if !is_cover_name(&name) {
       continue;
     }
-    let Some(name) = p.file_name().map(|s| s.to_string_lossy().into_owned()) else {
-      continue;
-    };
-    if name.starts_with('.') {
+    let ty = entry.file_type()?;
+    if ty.is_dir() {
       continue;
     }
+    anyhow::ensure!(ty.is_file(), "封面目录存在链接或非常规文件：{}", p.display());
     out.push((name, p));
   }
   out.sort_by(|a, b| a.0.cmp(&b.0));
-  out
+  Ok(out)
 }
 
 /// 汇总推送用本地封面：书库 covers 目录 + 旧版独立 covers_path 配置（同名取其一）
 ///
 /// 桌面端若配置了 covers_path，store_cover 写入的是该目录而非书库 covers 目录；
 /// 只推送书库 covers 会让这部分封面永远无法到达云端，移动端重定位随之失败。
-fn collect_push_covers(library_covers: &Path, alt_covers: Option<&Path>) -> Vec<(String, PathBuf)> {
+fn collect_push_covers(library_covers: &Path, alt_covers: Option<&Path>) -> anyhow::Result<Vec<(String, PathBuf)>> {
   let mut merged: HashMap<String, PathBuf> = HashMap::new();
-  for (name, path) in collect_local_covers(library_covers) {
+  for (name, path) in collect_local_covers(library_covers)? {
     merged.entry(name).or_insert(path);
   }
-  if let Some(dir) = alt_covers {
-    for (name, path) in collect_local_covers(dir) {
+  if let Some(dir) = alt_covers.filter(|d| *d != library_covers) {
+    for (name, path) in collect_local_covers(dir)? {
       merged.entry(name).or_insert(path);
     }
   }
   let mut out: Vec<(String, PathBuf)> = merged.into_iter().collect();
   out.sort_by(|a, b| a.0.cmp(&b.0));
-  out
+  Ok(out)
 }
 
 /// 同步到云端：本地书库完整覆盖云端
 ///
 /// ① EPUB：同名且 SHA-256 一致才跳过，其余覆盖上传；云端多出的 → 删除
 /// ② covers：同上（忽略点文件）
-/// ③ 数据库：VACUUM INTO 生成一致性快照 → 整份覆盖上传（失败回退直接读文件）
+/// ③ 数据库：上传只包含当前书库和文件清单的一致性快照
 /// 单文件失败仅计入 report.errors，不中断整体同步；
 /// 每个文件处理完检查取消令牌，进度经 progress 回调实时上报。
 pub async fn push_library(
@@ -1040,7 +1100,6 @@ pub async fn push_library(
   cancel.check()?;
   let client = Arc::new(DavClient::new(cfg, ctx.name, cancel)?);
   let (remote_root, remote_covers) = client.list_library(true).await?;
-  let covers_url = format!("{}/{}", client.base, COVERS_DIR);
   let mut report = SyncReport::default();
 
   // ---------- ① EPUB：本地 → 云端 ----------
@@ -1050,12 +1109,20 @@ pub async fn push_library(
 
   // 进度：EPUB + covers + 数据库快照
   let covers_dir = &ctx.covers_dir;
-  let _ = std::fs::create_dir_all(covers_dir);
+  std::fs::create_dir_all(covers_dir).context("无法访问本地封面目录")?;
   crate::config::ensure_nomedia(covers_dir);
   // 旧版 covers_path 独立配置目录中的封面一并推送（与主封面目录求并集）
   let alt_covers = crate::config::AppConfig::load().covers_path;
-  let local_covers = collect_push_covers(covers_dir, alt_covers.as_deref());
-  let total = (local_files.len() + local_covers.len() + 1) as i64;
+  let mut local_covers = collect_push_covers(covers_dir, alt_covers.as_deref())?;
+  let mut local_cover_names: HashSet<String> =
+    local_covers.iter().map(|(n, _)| n.clone()).collect();
+  let snapshot = snapshot::prepare(ctx.library_id, &local_names, &mut local_cover_names)?;
+  local_covers.retain(|(name, _)| local_cover_names.contains(name));
+  let extra_books = remote_root.keys().filter(|n|
+    n.to_ascii_lowercase().ends_with(".epub") && !local_names.contains(*n)).count();
+  let extra_covers = remote_covers.keys().filter(|n|
+    is_cover_name(n) && !local_cover_names.contains(*n)).count();
+  let total = (local_files.len() + local_covers.len() + extra_books + extra_covers + 1) as i64;
   let mut current: i64 = 0;
   let mut emit = |_stage: &str, message: String| {
     current += 1;
@@ -1067,12 +1134,11 @@ pub async fn push_library(
     });
   };
 
-  let mut jobs = Vec::with_capacity(local_files.len() + local_covers.len());
-  for (files, remote, cover) in [(&local_files, &remote_root, false), (&local_covers, &remote_covers, true)] {
-    for (name, path) in files {
-      jobs.push(FileJob::new(name, path.clone(), remote.get(name), cover));
-    }
-  }
+  let (mut jobs, book_parts) = remote_root.plan_push(&local_files, false)?;
+  let (covers, cover_parts) = remote_covers.plan_push(&local_covers, true)?;
+  client.create_parts(&book_parts, false).await?;
+  client.create_parts(&cover_parts, true).await?;
+  jobs.extend(covers);
   let mut hashes = transfer_files(
     &client, Direction::Push, jobs, remote_root.get(MANIFEST_NAME), cancel, &mut report, &mut emit,
   ).await?;
@@ -1088,12 +1154,12 @@ pub async fn push_library(
   }
 
   // 云端多出的 EPUB → 删除（本地已不存在的书不应继续留在云端）
-  for name in remote_root.keys() {
+  for (name, file) in &remote_root.files {
     if !name.to_lowercase().ends_with(".epub") || local_names.contains(name) {
       continue;
     }
     cancel.check()?;
-    let url = format!("{}/{}", client.base, encode_seg(name));
+    let url = format!("{}/{}", client.base, file_key(name, false, file.part.as_deref()));
     if client.gate.stopped().is_some() {
       break;
     }
@@ -1112,14 +1178,12 @@ pub async fn push_library(
   }
 
   // ---------- ② covers：本地 → 云端 ----------
-  let local_cover_names: HashSet<String> =
-    local_covers.iter().map(|(n, _)| n.clone()).collect();
-  for name in remote_covers.keys() {
-    if name.starts_with('.') || local_cover_names.contains(name) {
+  for (name, file) in &remote_covers.files {
+    if !is_cover_name(name) || local_cover_names.contains(name) {
       continue;
     }
     cancel.check()?;
-    let url = format!("{covers_url}/{}", encode_seg(name));
+    let url = format!("{}/{}", client.base, file_key(name, true, file.part.as_deref()));
     if client.gate.stopped().is_some() {
       break;
     }
@@ -1145,8 +1209,8 @@ pub async fn push_library(
   // ---------- ③ 数据库快照：整份覆盖上传 ----------
   cancel.check()?;
   emit("db", "上传数据库快照…".into());
-  match push_db_snapshot(&client).await {
-    Ok(()) => report.uploaded += 1,
+  match client.upload(&format!("{}/{}", client.base, DB_FILE_NAME), snapshot).await {
+    Ok(_) => report.uploaded += 1,
     Err(e) => {
       report.failed += 1;
       warn!("WebDav 推送失败: {DB_FILE_NAME}: 上传失败 {e}");
@@ -1175,40 +1239,9 @@ pub async fn push_library(
   Ok(report)
 }
 
-/// 生成并上传本地数据库的一致性快照
-///
-/// VACUUM INTO 在读取事务中产出干净快照（不受其他连接并发写影响、自动压缩）；
-/// 失败时回退为直接读取数据库文件（存在极小概率读到写事务中间态）。
-async fn push_db_snapshot(client: &DavClient) -> anyhow::Result<()> {
-  let tmp = crate::config::temp_dir().join(format!(
-    "mna-webdav-push-{}-{}.db",
-    std::process::id(),
-    unix_secs()
-  ));
-  let _ = std::fs::remove_file(&tmp);
-  let snapshot = with_local_db(|conn| {
-    conn
-      .execute(
-        "VACUUM INTO ?1",
-        rusqlite::params![tmp.to_string_lossy().as_ref()],
-      )
-      .map(|_| ())
-      .map_err(|e| anyhow!("{e}"))
-  });
-  let bytes = match snapshot {
-    Ok(()) => std::fs::read(&tmp).map_err(|e| anyhow!("快照文件读取失败: {e}")),
-    Err(e) => {
-      warn!("VACUUM INTO 快照失败，回退直接读取数据库文件: {e}");
-      let db_path = crate::config::AppConfig::load().database_file();
-      std::fs::read(&db_path).map_err(|e| anyhow!("数据库文件读取失败: {e}"))
-    }
-  };
-  let _ = std::fs::remove_file(&tmp);
-  client.upload(&format!("{}/{}", client.base, DB_FILE_NAME), bytes?).await.map(|_| ())
-}
-
 /// 从云端同步：云端完整覆盖本地
 ///
+/// 先核对云端快照与目录，再执行文件传输及书库替换。
 /// ① covers：云端 → 本地（缺失或内容不同才写入）
 /// ② EPUB：云端 → 本地（缺失或内容不同才写入）；本地多出的 → 删除
 /// ③ 数据库：云端快照按目标书库整库覆盖（含短评/来源）；云端无快照时
@@ -1224,6 +1257,9 @@ pub async fn pull_library(
   cancel.check()?;
   let client = Arc::new(DavClient::new(cfg, ctx.name, cancel)?);
   let (remote_root, remote_covers) = client.list_library(false).await?;
+  if (remote_root.partitioned() || remote_covers.partitioned()) && !remote_root.contains_key(DB_FILE_NAME) {
+    anyhow::bail!("云端分目录书库缺少数据库快照，可能尚未完成推送，请先从完整书库继续推送");
+  }
   if !remote_root.keys().any(|n| n == DB_FILE_NAME || n.to_lowercase().ends_with(".epub")) {
     return Err(anyhow!(
       "云端书库目录为空（请先在其他设备执行「同步到云端」，或检查书库名/远程目录是否一致）"
@@ -1237,7 +1273,7 @@ pub async fn pull_library(
 
   let mut report = SyncReport { total: remote_files.len(), ..SyncReport::default() };
   let covers_dir = &ctx.covers_dir;
-  let _ = std::fs::create_dir_all(covers_dir);
+  std::fs::create_dir_all(covers_dir).context("无法访问本地封面目录")?;
   crate::config::ensure_nomedia(covers_dir);
 
   // 下载前预检目标目录可写（EPUB 写书库目录、封面写封面目录；
@@ -1246,7 +1282,35 @@ pub async fn pull_library(
   ensure_dir_writable(covers_dir)?;
 
   // 进度：云端 EPUB + covers + 数据库覆盖
-  let total = (remote_files.len() + remote_covers.len() + 1) as i64;
+  let local_files = collect_local_epubs(ctx.library_dir)?;
+  remote_root.check_names(&local_files, false)?;
+  remote_covers.check_names(&collect_local_covers(covers_dir)?, true)?;
+  let extra_books = local_files.iter().filter(|(n, _)| !remote_files.contains(n)).count();
+  let cover_count = remote_covers.keys().filter(|name| is_cover_name(name)).count();
+  let total = (remote_files.len() + cover_count + extra_books + 1) as i64;
+  let snapshot = if let Some(file) = remote_root.get(DB_FILE_NAME) {
+    progress(SyncProgress {
+      phase: "webdav-pull".into(), current: 0, total, message: "核对云端数据库与文件清单…".into(),
+    });
+    cancel.check()?;
+    match client.fetch_snapshot(file, &remote_files, &remote_covers).await {
+      Ok(verified) => {
+        report.downloaded += 1;
+        Some(verified)
+      }
+      Err(e) => {
+        cancel.check()?;
+        let msg = format!("{DB_FILE_NAME}: 云端快照核对失败，未覆盖本地书籍：{e:#}");
+        warn!("{msg}");
+        report.failed += 1;
+        report.errors.push(msg);
+        note_server_status(&client, &mut report);
+        return Ok(report);
+      }
+    }
+  } else {
+    None
+  };
   let mut current: i64 = 0;
   let mut emit = |_stage: &str, message: String| {
     current += 1;
@@ -1259,10 +1323,9 @@ pub async fn pull_library(
   };
 
   // ---------- ① 封面、② EPUB：云端 → 本地 ----------
-  let local_files = collect_local_epubs(ctx.library_dir)?;
   let mut jobs = Vec::with_capacity(remote_files.len() + remote_covers.len());
-  for (name, remote) in &remote_covers {
-    if !name.starts_with('.') {
+  for (name, remote) in &remote_covers.files {
+    if is_cover_name(name) {
       jobs.push(FileJob::new(name, covers_dir.join(name), Some(remote), true));
     }
   }
@@ -1284,60 +1347,20 @@ pub async fn pull_library(
   }
   // ---------- ③ 数据库：云端快照整库覆盖（作用域限定目标书库） ----------
   cancel.check()?;
-  emit("db", "应用云端数据库…".into());
-  let mut db_covered = false;
-  if remote_root.contains_key(DB_FILE_NAME) {
-    match client
-      .download(&format!("{}/{}", client.base, DB_FILE_NAME))
-      .await
-    {
-      Ok(bytes) => {
-        cancel.check()?;
-        report.downloaded += 1;
-        let tmp = crate::config::temp_dir().join(format!(
-          "mna-webdav-pull-{}-{}.db",
-          std::process::id(),
-          unix_secs()
-        ));
-        if std::fs::write(&tmp, &bytes).is_ok() {
-          let result = Connection::open(tmp.to_string_lossy().as_ref())
-            .map_err(|e| anyhow!("云端数据库打开失败: {e}"))
-            .and_then(|remote_conn| {
-              with_local_db(|conn| {
-                crate::db::replace_library_from_remote(
-                  conn,
-                  &remote_conn,
-                  ctx.library_id,
-                  covers_dir,
-                  &remote_files,
-                )
-                .map_err(|e| anyhow!("{e}"))
-              })
-            });
-          match result {
-            Ok(stats) => {
-              report.books_imported = stats.inserted;
-              report.books_updated = stats.updated;
-              report.books_deleted = stats.deleted;
-              db_covered = true;
-            }
-            Err(e) => {
-              let msg = format!("{DB_FILE_NAME}: 云端数据覆盖失败: {e}");
-              warn!("{msg}");
-              report.failed += 1;
-              report.errors.push(msg);
-            }
-          }
-          let _ = std::fs::remove_file(&tmp);
-        } else {
-          report.failed += 1;
-          report.errors.push("云端数据库缓存写入失败".into());
-        }
+  emit("db", "更新本地书架…".into());
+  cancel.check()?;
+  if let Some(snapshot) = snapshot {
+    match snapshot.apply(ctx, &remote_files) {
+      Ok(stats) => {
+        report.books_imported = stats.inserted;
+        report.books_updated = stats.updated;
+        report.books_deleted = stats.deleted;
       }
       Err(e) => {
-        warn!("WebDav 拉取失败: {DB_FILE_NAME}: 下载失败 {e}");
+        let msg = format!("{DB_FILE_NAME}: 云端数据覆盖失败: {e}");
+        warn!("{msg}");
         report.failed += 1;
-        report.errors.push(format!("{DB_FILE_NAME}: 下载失败 {e}"))
+        report.errors.push(msg);
       }
     }
   }
@@ -1346,6 +1369,17 @@ pub async fn pull_library(
   // 清单或快照访问受限时不执行本地删除，不用骨架数据覆盖已有书库。
   if report.failed > 0 {
     return Ok(report);
+  }
+  if report.books_imported + report.books_updated < remote_files.len() {
+    match with_local_db(|conn| register_missing(conn, ctx, &remote_files, cancel)) {
+      Ok(n) => report.books_imported += n,
+      Err(e) => {
+        cancel.check()?;
+        report.failed += 1;
+        report.errors.push(format!("补登记书籍失败，已跳过本地清理：{e:#}"));
+        return Ok(report);
+      }
+    }
   }
   for (name, path) in &local_files {
     if remote_files.contains(name) {
@@ -1368,32 +1402,9 @@ pub async fn pull_library(
     }
   }
 
-  // 云端无快照：降级为骨架登记（幂等，不覆盖已有书籍数据）
-  if !db_covered {
-    let register = with_local_db(|conn| {
-      // 无快照时没有来源添加顺序，新登记的书按文件名稳定排列。
-      let mut names: Vec<_> = remote_files.iter().collect();
-      names.sort_unstable();
-      for name in names {
-        let path = ctx.library_dir.join(name);
-        if let Err(e) =
-          register_downloaded_epub(conn, ctx.library_id, name, &path, ctx.default_tags)
-        {
-          let msg = format!("{name}: 登记失败 {e}");
-          warn!("{msg}");
-        }
-      }
-      Ok(())
-    });
-    if let Err(e) = register {
-      report.failed += 1;
-      report.errors.push(format!("本地数据库打开失败: {e}"));
-    }
-  }
-
   // ---------- ④ 重算封面引用 + 清扫无主封面文件 ----------
   match with_local_db(|conn| {
-    crate::db::seed_cover_refs(conn);
+    crate::db::seed_cover_refs(conn)?;
     Ok(crate::db::cleanup_unreferenced_covers(conn, covers_dir))
   }) {
     Ok(n) if n > 0 => info!("已清扫无主封面文件 {n} 个"),
@@ -1416,13 +1427,6 @@ pub async fn pull_library(
     report.manifest_hits
   );
   Ok(report)
-}
-
-fn unix_secs() -> u64 {
-  std::time::SystemTime::now()
-    .duration_since(std::time::UNIX_EPOCH)
-    .map(|d| d.as_secs())
-    .unwrap_or(0)
 }
 
 #[cfg(test)]
