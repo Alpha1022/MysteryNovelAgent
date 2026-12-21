@@ -1,0 +1,111 @@
+# 仅用于完成原标签 v0.1.9 的一次发布。输入来自同一标签的构建 #35。
+name: 完成 v0.1.9 打包与发布
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/complete-0.1.9.yml]
+permissions:
+  actions: read
+  contents: read
+env:
+  TAURI_CLI_VERSION: '2.13.1'
+
+jobs:
+  build-macos:
+    name: macOS（universal DMG）
+    if: github.repository == 'Alpha1022/MysteryNovelAgent' && github.event.before == 'd0c96f719f6af23d4d6c8ae523f56243de1b6c7d'
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/v0.1.9
+          persist-credentials: false
+      - name: 核对标签对应的提交
+        run: test "$(git rev-parse HEAD)" = 'fc40ad3fe91bbefa02bcb72e9cdd821d87034a5d'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: ./.github/actions/setup-tauri
+        with:
+          version: ${{ env.TAURI_CLI_VERSION }}
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: mac-bin-*
+          github-token: ${{ github.token }}
+          run-id: '50748345972'
+          path: binaries
+      # 与 Tauri 的 universal 构建使用同样的目录和 lipo 合并方式。bundle 不重新编译 Rust。
+      - name: 合并双架构并打包 DMG
+        run: |
+          set -euo pipefail
+          out=target/universal-apple-darwin/release
+          mkdir -p "$out" dist
+          lipo -create binaries/mac-bin-{aarch64,x86_64}-apple-darwin/mystery-gui -output "$out/mystery-gui"
+          chmod +x "$out/mystery-gui"
+          # Xcode 的 -verify_arch 会将后面所有参数当作架构名，输入文件必须在它前面。
+          lipo "$out/mystery-gui" -verify_arch arm64 x86_64
+          cargo tauri bundle --target universal-apple-darwin --bundles app,dmg --ci
+          apps=("$out"/bundle/macos/*.app)
+          binary=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${apps[0]}/Contents/Info.plist")
+          lipo "${apps[0]}/Contents/MacOS/$binary" -verify_arch arm64 x86_64
+          cp "$out"/bundle/dmg/*.dmg dist/mystery-shelf-macos-universal.dmg
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dist-macos
+          path: dist/*
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    permissions:
+      contents: write
+      actions: read
+    name: 发布
+    needs: build-macos
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: dist-*
+          github-token: ${{ github.token }}
+          run-id: '50748345972'
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v7
+        with:
+          name: dist-macos
+          path: dist
+      - name: 发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # 本 job 不做 checkout（只下载产物）——gh 无法从本地 git 解析
+          # 目标仓库，所有命令必须用 -R 显式指定
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          test "$(gh api "repos/$REPO/git/ref/tags/v0.1.9" --jq '.object.sha')" = '53cac83edd8b0c7efc54e9452a8e7db466e5aa60'
+          test "$(gh api "repos/$REPO/actions/runs/50748345972" --jq '.head_sha')" = 'fc40ad3fe91bbefa02bcb72e9cdd821d87034a5d'
+          for file in windows-x64-setup.exe linux-amd64.deb linux-amd64.AppImage android-universal.apk macos-universal.dmg; do
+            test -s "dist/mystery-shelf-$file"
+          done
+          test "$(find dist -type f | wc -l)" -eq 5
+          echo "本次产物："; ls -la dist/
+          gh release create v0.1.9 --verify-tag dist/* \
+            -R "$REPO" \
+            --title "Release v0.1.9" \
+            --notes "### 升级提示
+
+          - 坚果云大书库会自动分目录。请先将所有同步设备升级到 v0.1.9 或更高版本，再推送书库。旧客户端无法识别分目录。
+          - 在「来源管理」中可重新获取全部来源并选择采用作者。编辑系列时可以留空卷号。修改 EPUB 元数据可能改变 Readest 指纹，建议先备份阅读数据。
+
+          [本版使用说明](https://github.com/${REPO}/blob/v0.1.9/README.md)
+
+          ### 安装包
+
+          - Windows：mystery-shelf-windows-x64-setup.exe（NSIS 安装包）
+          - Linux：deb / AppImage
+          - Android：universal APK（arm64 + armv7）
+          - macOS：universal DMG
+          - iOS：仅做 Rust 编译检查（真机分发需 Apple 开发者证书签名）"
