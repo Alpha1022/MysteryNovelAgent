@@ -233,6 +233,8 @@ jobs:
           BT="$ANDROID_HOME/build-tools/36.0.0"
           "$BT/apksigner" verify --verbose "$APK"
           "$BT/zipalign" -c -P 16 4 "$APK"
+          python3 .github/scripts/check_apk_alignment.py "$APK" \
+            "$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           "$BT/aapt" dump badging "$APK" > "$RUNNER_TEMP/mystery-apk-info.txt"
           grep -F "package: name='com.mystery_novel_agent'" "$RUNNER_TEMP/mystery-apk-info.txt"
           grep -F "versionName='${GITHUB_REF_NAME#v}'" "$RUNNER_TEMP/mystery-apk-info.txt"
@@ -402,6 +404,10 @@ jobs:
             -R "$REPO" \
             --title "Release ${GITHUB_REF_NAME}" \
             --notes "### 本版修复
+
+          - 修复 Android 原生库在 16 KB 内存页设备上可能无法加载的问题。安装包继续支持 4 KB 内存页，保留 ARM64 和 ARMv7 两种架构。
+
+          ### 包含 v0.1.10 的修复
 
           - 在书架或详情页删书时，若 EPUB 副本无法删除，书架记录和评论会保留。批量删除失败的书保持选中，Android 公共书库缺少权限时可以直接去授权后重试。
           - 修复旧版应用生成的合集可能留下 EPUB 的问题。原始导入文件依然受保护，升级不会自动清扫未登记的文件。
