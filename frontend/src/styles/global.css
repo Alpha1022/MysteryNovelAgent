@@ -1069,9 +1069,16 @@ a {
 
 .action-error {
   margin-top: 10px;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
   color: #d17a6f;
   font-size: 12px;
   font-family: var(--sans);
+}
+
+.action-error .storage-grant {
+  display: block;
+  margin-top: 10px;
 }
 
 /* ============ 导入确认弹窗 ============ */

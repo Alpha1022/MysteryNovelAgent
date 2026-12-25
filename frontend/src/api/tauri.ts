@@ -96,7 +96,9 @@ export function switchLibrary(id: string): Promise<string> {
 export function chatbotChat(
   messages: ChatMessage[], taskId?: string, reviewBookId?: number, reviewDraftRequested = false,
 ): Promise<ChatReply> {
-  return invoke("chatbot_chat", { messages, taskId, reviewBookId, reviewDraftRequested });
+  // 旧工具轨迹仅供本地展示，不经 IPC 重传数百条查询结果。
+  const history = messages.map(({ role, content }) => ({ role, content }));
+  return invoke("chatbot_chat", { messages: history, taskId, reviewBookId, reviewDraftRequested });
 }
 
 /** 分析 EPUB（提取元数据 + claspclub 静默匹配） */

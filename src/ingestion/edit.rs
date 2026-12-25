@@ -5,8 +5,8 @@ use rusqlite::Connection;
 
 use crate::{config::AppConfig, db::{self, BookDetailRow}, library, utils};
 
-/// 只定位可写的书库副本。找不到归属书库时绝不退回另一本同名书或原始 EPUB。
-pub fn library_copy(cfg: &AppConfig, book: &BookDetailRow) -> Result<Option<PathBuf>> {
+/// 仅解析归属目录和单层文件名。读写前仍须检查文件类型和原件路径。
+pub(super) fn copy_path(cfg: &AppConfig, book: &BookDetailRow) -> Result<Option<PathBuf>> {
   let Some(file) = book.library_file.as_deref().filter(|f| !f.is_empty()) else {
     return Ok(None);
   };
@@ -18,14 +18,28 @@ pub fn library_copy(cfg: &AppConfig, book: &BookDetailRow) -> Result<Option<Path
     None => cfg.current_library().map(|lib| &lib.path),
   }.or_else(|| cfg.library_path.as_ref().filter(|_| owner.is_none() && cfg.libraries.is_empty()))
     .context("找不到书籍所属的书库")?;
-  let path = dir.join(file);
+  ensure!(!dir.as_os_str().is_empty(), "书库目录为空");
+  Ok(Some(dir.join(file)))
+}
+
+pub(super) fn overlaps_original(path: &Path, book: &BookDetailRow) -> Result<bool> {
+  if let Some(original) = book.file_path.as_deref().filter(|s| !s.is_empty()) {
+    if path == Path::new(original) {
+      return Ok(true);
+    }
+    if let Ok(original) = dunce::canonicalize(original) {
+      return Ok(dunce::canonicalize(path)? == original);
+    }
+  }
+  Ok(false)
+}
+
+/// 只定位可写的书库副本。找不到归属书库时绝不退回另一本同名书或原始 EPUB。
+pub fn library_copy(cfg: &AppConfig, book: &BookDetailRow) -> Result<Option<PathBuf>> {
+  let Some(path) = copy_path(cfg, book)? else { return Ok(None) };
   let meta = path.symlink_metadata().context("找不到书库副本")?;
   ensure!(meta.is_file(), "跳过符号链接或非普通文件");
-  if let Some(original) = book.file_path.as_deref().filter(|s| !s.is_empty())
-    && let Ok(original) = dunce::canonicalize(original)
-  {
-    ensure!(dunce::canonicalize(&path)? != original, "书库副本与原始文件重合，已跳过");
-  }
+  ensure!(!overlaps_original(&path, book)?, "书库副本与原始文件重合，已跳过");
   Ok(Some(path))
 }
 

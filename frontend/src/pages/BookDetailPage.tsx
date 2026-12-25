@@ -7,6 +7,7 @@ import {
   listSources,
   llmStatus,
   openBookFile,
+  openStoragePermissionSettings,
   setBookStatus,
   updateBookMeta,
 } from "../api/tauri";
@@ -160,7 +161,9 @@ export default function BookDetailPage() {
     setActionError(null);
     const ok = await confirm({
       title: "删除确认",
-      message: `确定将《${book.title}》移出书架吗？\n\n书库中的 EPUB 文件将删除，封面缓存按引用计数清理（原始导入文件不受影响）。`,
+      message: `确定删除《${book.title}》吗？\n\n` +
+        (book.library_file ? `将删除书库副本 ${book.library_file}。\n` : "这本书没有登记书库副本。\n") +
+        "原始导入文件会保留，未使用的封面缓存将清理。",
       okLabel: "删除",
       danger: true,
     });
@@ -268,7 +271,17 @@ export default function BookDetailPage() {
               {deleteBusy ? "删除中…" : "删除本书"}
             </button>
           </div>
-          {actionError && <div className="action-error">{actionError}</div>}
+          {actionError && (
+            <div className="action-error" role="alert">
+              {actionError}
+              {actionError.includes("所有文件访问") && (
+                <button className="btn primary storage-grant" onClick={() => void openStoragePermissionSettings()
+                  .catch(() => setActionError("请手动打开系统设置，授予本应用「所有文件访问」权限后重试。"))}>
+                  去授权
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

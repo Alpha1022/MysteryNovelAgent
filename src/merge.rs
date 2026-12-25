@@ -365,7 +365,7 @@ pub fn apply_merge(
     &title,
     &author,
     &tags,
-    &dest.to_string_lossy(),
+    "", // GUI 生成的合集只有书库副本，没有外部原件。
     &clasp_json,
   )?;
   db::update_book_enrichment(

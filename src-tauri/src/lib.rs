@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use mystery_novel_agent::db;
 use tauri::Manager;
 
+mod chat_context;
 mod commands;
 mod storage_permission;
 

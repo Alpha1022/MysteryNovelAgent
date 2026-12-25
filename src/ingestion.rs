@@ -15,6 +15,8 @@ mod manifest;
 use manifest::{fix_opf, opf_needs_fix};
 mod edit;
 pub use edit::{edit_book, library_copy, sync_book_copy};
+mod delete;
+pub use delete::delete_library_book;
 mod series;
 pub use series::repair_library_series;
 use series::set_epub_series;

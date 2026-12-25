@@ -246,7 +246,9 @@ commit_import（应用编辑 → finalize_import 落盘 → persist_import 入�
 
 `chatbot_chat` 命令 —— 一个小型 function-calling agent：
 
-- **系统提示按数据库实时构建**：注入当前书库标题 + 前 40 本书的元数据摘要（含豆瓣短评精选）+ 工具使用指引，其余让模型用工具按需检索（提示词明确要求"不要凭空猜测"）；
+- **系统提示按数据库实时构建**。书库总数、已读数、书评讨论对象及使用指引独立于书目。书目只含本地 ID、书名、作者、状态、系列和完成日期，优先选取问题中提到的书、在读和最近读完的书。
+- **长对话**。前端只将历史角色和正文发给 Rust，工具轨迹保留在本机。每次请求前，`src-tauri/src/chat_context.rs` 按序列化后的消息和工具定义计算空间，默认 64 KiB。遇到服务端上下文超限错误，依次尝试 32 KiB 和 20 KiB。这些是字节预算，模型实际 token 用量按接口回报记账。
+- **资料与工具调用**。完整保留本轮问题，按角色摘录旧发言。每组调用和返回值成对保留或整组省略。正文分页优先保留完整段落，缩短页面时调整续读游标。关闭工具后，只向模型提供带标记的检索资料。正文中的 DSML 调用标记不执行、不作为回答保存，最多请求模型纠正一次。
 - **读工具**（`chatbot_tools()`，OpenAI function calling 格式）：
   - `search_books(keyword)`：标题/作者/标签模糊检索；
   - `filter_books(status/author/tag)`：按条件过滤；
@@ -335,7 +337,7 @@ commit_import（应用编辑 → finalize_import 落盘 → persist_import 入�
 | `debug_log` | 前端诊断日志转发到 app.log（排查滚动/拖拽等问题时前端加一行即可） | 日志随 stdout + 数据目录 app.log 双写 |
 | `import_epub` | 确认后导入；`matched` 多条 = 合并本（标签并集 + LLM 融合简介 + 第一本封面）；结果回传 `fusion_model` / `fusion_error`（融合降级/失败原因，GUI 显式提示） | 携带 `task_id`：进度经 `task-progress` 事件实时推送，`cancel_task` 可打断（详情/融合/封面/短评各阶段 select! 中断；"写入书库"检查点后不可打断）；prepare 阶段书名/作者按 **clasp 详情 → 搜索条目 → 豆瓣页面** 优先回填（合并本作者取并集），确认弹窗中的用户编辑在 commit 时最终覆盖 |
 | `cancel_task` | 打断进行中的长任务（TaskRegistry 按 task_id 置位取消令牌） | 返回是否存在该任务 |
-| `delete_book` | 删除 DB 记录 + 书库 EPUB 副本 + 封面缓存（封面按引用计数，归零才删文件；原始导入文件不动） | 前端原生确认框 |
+| `delete_book` | 按所属书库校验并删除 EPUB 副本，数据库提交后才释放无引用封面。删除失败回滚书架记录、评论和来源，提交失败尝试恢复副本 | 详情和多选使用应用内确认框，Android 公共存储缺权限时提供授权入口 |
 | `update_book_meta` | 详情页编辑书名/作者/标签/简介，同步 EPUB 副本 | EPUB 写入失败仅降级更新 DB |
 | `upload_cover` | 手动封面替换：复制入 covers → 同步 EPUB 副本嵌入封面 → 更新 DB（`read_image_file` 供前端裁剪预览读取原图字节） | EPUB 写入失败仅降级更新 DB；EditMetaModal 关闭时 `onClose(changed=true)` 触发详情刷新（封面经内容去重换新路径，不刷新页面会停留旧图） |
 | `get_settings` / `save_settings` | LLM 多 Provider（各含 Endpoint / API Key / 模型）+ 默认服务商/模型 + token 预算 + 模型价格表 + 用量与预估成本（逐模型 + 合计；`pricing_effective` 为"显式配置→内置预设"解析后的展示值） | 旧版单 provider 平铺配置自动迁移；名称去重校验；价格为非负数、按模型去重 |

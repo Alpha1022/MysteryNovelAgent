@@ -632,6 +632,8 @@ export default function LibraryPage() {
   const onGrantStorage = async () => {
     try {
       await openStoragePermissionSettings();
+    } catch {
+      setWarnNotice("请手动打开系统设置，授予本应用「所有文件访问」权限后重试。");
     } finally {
       setPermPrompt(false);
     }
@@ -1116,27 +1118,40 @@ export default function LibraryPage() {
     if (selected.size === 0 || bulkBusy) return;
     const ok = await confirm({
       title: "删除确认",
-      message: `确定删除选中的 ${selected.size} 本书吗？\n\n书库中的 EPUB 文件与封面缓存将一并删除（原始导入文件不受影响）。`,
+      message: `确定删除选中的 ${selected.size} 本书吗？\n\n将删除书库中的 EPUB 副本和未使用的封面缓存，保留原始导入文件。`,
       okLabel: "删除",
       danger: true,
     });
     if (!ok) return;
     setBulkBusy(true);
     setError(null);
-    let done = 0;
-    let fail = 0;
+    setNotice(null);
+    setWarnNotice(null);
+    setPermPrompt(false);
+    const failed = new Set<number>();
+    let reason = "";
     for (const id of selected) {
       try {
         await deleteBook(id);
-        done++;
-      } catch {
-        fail++;
+      } catch (e) {
+        failed.add(id);
+        if (String(e).includes("所有文件访问")) {
+          setPermPrompt(true);
+        } else if (!reason) {
+          const book = books.find((b) => b.id === id);
+          reason = (book ? `《${book.title}》` : "") + String(e);
+        }
       }
     }
     setBulkBusy(false);
-    setSelected(new Set());
+    setSelected(failed);
     setRefresh((k) => k + 1);
-    setNotice(`已删除 ${done} 本` + (fail > 0 ? `，${fail} 本失败` : ""));
+    const done = selected.size - failed.size;
+    if (failed.size) {
+      setWarnNotice(`已删除 ${done} 本，${failed.size} 本失败，仍保持选中。${reason ? "\n" + reason : ""}`);
+    } else {
+      setNotice(`已删除 ${done} 本`);
+    }
   };
 
   const addBusy = analyzing || batchStatus != null;
@@ -1379,19 +1394,16 @@ export default function LibraryPage() {
       )}
 
       {permPrompt && (
-        <div className="notice warn batch-bar">
-          <div className="batch-info">
-            <div className="batch-text">
-              书库目录不可写：请在系统设置中授予「所有文件访问」权限后重试同步。
-              （也可以改用应用私有目录作为书库目录，无需任何权限）
-            </div>
+        <div className="notice warn" role="alert">
+          公共书库需要「所有文件访问」权限，请在系统设置中授权后重试。应用私有目录无需授权。
+          <div className="action-bar">
+            <button className="btn primary" onClick={() => void onGrantStorage()}>
+              去授权
+            </button>
+            <button className="btn" onClick={() => setPermPrompt(false)}>
+              知道了
+            </button>
           </div>
-          <button className="btn small primary" onClick={() => void onGrantStorage()}>
-            去授权
-          </button>
-          <button className="btn small" onClick={() => setPermPrompt(false)}>
-            知道了
-          </button>
         </div>
       )}
       {syncBusy && syncDir && (
